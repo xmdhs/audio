@@ -1,5 +1,6 @@
 <!DOCTYPE html>
 <html>
+
 <head>
     <title>Audio Capture</title>
     <style>
@@ -8,6 +9,7 @@
             text-align: center;
             margin: 50px;
         }
+
         button {
             padding: 10px 20px;
             font-size: 16px;
@@ -15,11 +17,13 @@
         }
     </style>
 </head>
+
 <body>
     <h1>Audio Capture and Streaming</h1>
     <button id="startBtn">Start Recording</button>
     <button id="stopBtn" disabled>Stop Recording</button>
     <div id="status">Not recording</div>
+    <div id="blackScreenOverlay"></div>
 
     <script>
         let ws;
@@ -33,50 +37,52 @@
 
         function startRecording() {
             // 连接到 WebSocket 服务器
-            ws = new WebSocket('ws://localhost:8080/ws');
-            
-            ws.onopen = function() {
+            ws = new WebSocket('ws://192.168.50.124:8080/ws');
+
+            ws.onopen = function () {
                 document.getElementById('status').textContent = 'Connected to server';
             };
-            
-            ws.onerror = function(error) {
+
+            ws.onerror = function (error) {
                 console.error('WebSocket error:', error);
                 document.getElementById('status').textContent = 'Connection error';
             };
-            
+
             // 请求音频权限
             navigator.mediaDevices.getUserMedia({ audio: true })
-                .then(function(stream) {
+                .then(function (stream) {
                     document.getElementById('startBtn').disabled = true;
                     document.getElementById('stopBtn').disabled = false;
                     document.getElementById('status').textContent = 'Recording...';
-                    
+
                     // 创建音频上下文
                     audioContext = new (window.AudioContext || window.webkitAudioContext)();
                     microphone = audioContext.createMediaStreamSource(stream);
-                    
+
                     // 创建 ScriptProcessorNode（在实际应用中建议使用 AudioWorklet）
-                    scriptProcessor = audioContext.createScriptProcessor(4096, 1, 1);
-                    
+                    scriptProcessor = audioContext.createScriptProcessor(2048, 1, 1);
+
                     // 连接节点
                     microphone.connect(scriptProcessor);
                     scriptProcessor.connect(audioContext.destination);
-                    
+
                     // 处理音频数据
-                    scriptProcessor.onaudioprocess = function(e) {
+                    scriptProcessor.onaudioprocess = function (e) {
                         if (ws.readyState === WebSocket.OPEN) {
                             // 获取左声道数据
                             const inputData = e.inputBuffer.getChannelData(0);
-                            
+
                             // 转换为 PCM16
                             const pcmData = convertFloat32ToPCM16(inputData);
-                            
+
                             // 发送 PCM 数据
                             ws.send(pcmData);
                         }
                     };
+                    requestWakeLock();
+                    enableBlackScreenFull()
                 })
-                .catch(function(err) {
+                .catch(function (err) {
                     console.error('Error accessing microphone:', err);
                     document.getElementById('status').textContent = 'Microphone access denied';
                 });
@@ -95,7 +101,7 @@
             if (ws) {
                 ws.close();
             }
-            
+
             document.getElementById('startBtn').disabled = false;
             document.getElementById('stopBtn').disabled = true;
             document.getElementById('status').textContent = 'Recording stopped';
@@ -105,14 +111,78 @@
         function convertFloat32ToPCM16(float32Array) {
             const buffer = new ArrayBuffer(float32Array.length * 2);
             const view = new DataView(buffer);
-            
+
             for (let i = 0; i < float32Array.length; i++) {
                 const s = Math.max(-1, Math.min(1, float32Array[i]));
                 view.setInt16(i * 2, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
             }
-            
+
             return buffer;
         }
+
+
+        let wakeLock = null;
+
+        async function requestWakeLock() {
+            try {
+                wakeLock = await navigator.wakeLock.request('screen');
+                wakeLock.addEventListener('release', () => {
+                    console.log('Wake Lock 释放');
+                });
+            } catch (err) {
+                console.error('无法获取 Wake Lock:', err);
+            }
+        }
+
+        // 释放 Wake Lock
+        function releaseWakeLock() {
+            if (wakeLock) {
+                wakeLock.release();
+                wakeLock = null;
+            }
+        }
+
+        const blackOverlay = document.getElementById('blackScreenOverlay');
+
+        async function enableBlackScreenFull() {
+            try {
+                // 尝试全屏（仅在用户触发的事件中有效，如点击按钮）
+                if (!document.fullscreenElement) {
+                    await document.documentElement.requestFullscreen();
+                }
+
+                // 延迟一点时间，确保全屏生效后再显示黑屏
+                setTimeout(() => {
+                    blackOverlay.style.display = 'block';
+                    blackOverlay.style.width = window.innerWidth + 'px';
+                    blackOverlay.style.height = window.innerHeight + 'px';
+                }, 100);
+
+            } catch (err) {
+                console.warn('全屏模式无法触发:', err);
+                // fallback: 直接显示黑屏覆盖
+                blackOverlay.style.display = 'block';
+                blackOverlay.style.width = window.innerWidth + 'px';
+                blackOverlay.style.height = window.innerHeight + 'px';
+            }
+        }
+
     </script>
 </body>
+
+<style>
+    /* CSS */
+    #blackScreenOverlay {
+        position: fixed;
+        top: 0;
+        left: 0;
+        width: 100vw;
+        height: 100vh;
+        background-color: black;
+        z-index: 9999;
+        display: none;
+        /* 默认隐藏 */
+    }
+</style>
+
 </html>

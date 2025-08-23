@@ -30,7 +30,8 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		log.Print("device failed: ", err)
 		return
 	}
-	time.Sleep(5 * time.Second)
+	// 添加一个小的延迟，确保设备完全初始化
+	time.Sleep(100 * time.Millisecond)
 
 	read, writer := io.Pipe()
 
@@ -55,12 +56,7 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 				fmt.Println("长度错误")
 				continue
 			}
-			success := device.SubmitAudioData(buf)
-			if !success {
-				fmt.Println("Failed to submit audio data")
-				return
-			}
-
+			device.SubmitAudioData(buf)
 		}
 
 	}()
@@ -72,17 +68,8 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 
-		// Submit some dummy audio data (960 bytes as required)
+		// Submit audio data
 		writer.Write(p)
-
-		fmt.Println("Virtual microphone unplugged")
-
-		// 打印接收到的数据长度
-		fmt.Printf("Received audio data length: %d bytes\n", len(p))
-
-		// 在这里处理 PCM16 音频数据
-		// 处理部分留空，仅打印长度
-
 	}
 }
 
@@ -128,5 +115,5 @@ func main() {
 	http.Handle("/", http.FileServer(http.Dir(".")))
 
 	fmt.Println("Server started on :8080")
-	log.Fatal(http.ListenAndServe("127.0.0.1:8080", nil))
+	log.Fatal(http.ListenAndServe(":8080", nil))
 }

@@ -35,12 +35,14 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 
 	read, writer := io.Pipe()
 
+	log.Println("连接建立成功", r.RemoteAddr)
+
 	defer func() {
 		device.Unplug()
 		device.Close()
 		hub.Close()
 		read.Close()
-		fmt.Println("关闭")
+		log.Println("关闭", r.RemoteAddr)
 	}()
 
 	go func() {
@@ -49,11 +51,11 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		for {
 			n, err := io.ReadFull(read, buf)
 			if err != nil {
-				fmt.Println("读取错误:", err)
+				log.Println("读取错误:", err)
 				break
 			}
 			if n != 960 {
-				fmt.Println("长度错误")
+				log.Println("长度错误")
 				continue
 			}
 			device.SubmitAudioData(buf)

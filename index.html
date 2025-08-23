@@ -1,168 +1,118 @@
 <!DOCTYPE html>
 <html>
-
 <head>
-    <title>WebRTC音频流</title>
+    <title>Audio Capture</title>
+    <style>
+        body {
+            font-family: Arial, sans-serif;
+            text-align: center;
+            margin: 50px;
+        }
+        button {
+            padding: 10px 20px;
+            font-size: 16px;
+            margin: 10px;
+        }
+    </style>
 </head>
-
 <body>
-    <h1>WebRTC音频流</h1>
-    <button id="startButton">开始流传输</button>
-    <button id="stopButton" disabled>停止流传输</button>
-    <div id="status">未连接</div>
+    <h1>Audio Capture and Streaming</h1>
+    <button id="startBtn">Start Recording</button>
+    <button id="stopBtn" disabled>Stop Recording</button>
+    <div id="status">Not recording</div>
 
     <script>
-        // 全局变量
-        let pc;
-        let localStream;
-        let isStreaming = false;
-        let answerPollingInterval;
+        let ws;
+        let mediaRecorder;
+        let audioContext;
+        let scriptProcessor;
+        let microphone;
 
-        // 获取DOM元素
-        const startButton = document.getElementById('startButton');
-        const stopButton = document.getElementById('stopButton');
-        const statusDiv = document.getElementById('status');
+        document.getElementById('startBtn').addEventListener('click', startRecording);
+        document.getElementById('stopBtn').addEventListener('click', stopRecording);
 
-        // 事件监听器
-        startButton.addEventListener('click', startStreaming);
-        stopButton.addEventListener('click', stopStreaming);
-
-        async function startStreaming() {
-            // 更新UI
-            startButton.disabled = true;
-            statusDiv.textContent = '连接中...';
-
-            try {
-                // 获取用户媒体
-                localStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-
-                // 创建对等连接
-                // 不使用STUN服务器，适用于局域网环境
-                pc = new RTCPeerConnection({
-                    iceServers: []
-                });
-
-                // 将本地流添加到对等连接
-                localStream.getTracks().forEach(track => {
-                    pc.addTrack(track, localStream);
-                });
-
-                // 处理ICE候选
-                pc.onicecandidate = async (event) => {
-                    if (event.candidate) {
-                        // 将ICE候选发送到服务器
-                        try {
-                            const response = await fetch('/candidate', {
-                                method: 'POST',
-                                headers: {
-                                    'Content-Type': 'application/json'
-                                },
-                                body: JSON.stringify({
-                                    type: 'candidate',
-                                    candidate: event.candidate.candidate,
-                                    sdpMLineIndex: event.candidate.sdpMLineIndex,
-                                    sdpMid: event.candidate.sdpMid
-                                })
-                            });
-
-                            if (!response.ok) {
-                                throw new Error(`HTTP error! status: ${response.status}`);
-                            }
-                            console.log('Candidate sent successfully');
-                        } catch (error) {
-                            console.error('Error sending candidate:', error);
-                            statusDiv.textContent = '错误: 发送候选失败';
+        function startRecording() {
+            // 连接到 WebSocket 服务器
+            ws = new WebSocket('ws://localhost:8080/ws');
+            
+            ws.onopen = function() {
+                document.getElementById('status').textContent = 'Connected to server';
+            };
+            
+            ws.onerror = function(error) {
+                console.error('WebSocket error:', error);
+                document.getElementById('status').textContent = 'Connection error';
+            };
+            
+            // 请求音频权限
+            navigator.mediaDevices.getUserMedia({ audio: true })
+                .then(function(stream) {
+                    document.getElementById('startBtn').disabled = true;
+                    document.getElementById('stopBtn').disabled = false;
+                    document.getElementById('status').textContent = 'Recording...';
+                    
+                    // 创建音频上下文
+                    audioContext = new (window.AudioContext || window.webkitAudioContext)();
+                    microphone = audioContext.createMediaStreamSource(stream);
+                    
+                    // 创建 ScriptProcessorNode（在实际应用中建议使用 AudioWorklet）
+                    scriptProcessor = audioContext.createScriptProcessor(4096, 1, 1);
+                    
+                    // 连接节点
+                    microphone.connect(scriptProcessor);
+                    scriptProcessor.connect(audioContext.destination);
+                    
+                    // 处理音频数据
+                    scriptProcessor.onaudioprocess = function(e) {
+                        if (ws.readyState === WebSocket.OPEN) {
+                            // 获取左声道数据
+                            const inputData = e.inputBuffer.getChannelData(0);
+                            
+                            // 转换为 PCM16
+                            const pcmData = convertFloat32ToPCM16(inputData);
+                            
+                            // 发送 PCM 数据
+                            ws.send(pcmData);
                         }
-                    }
-                };
-
-                // 创建offer
-                const offer = await pc.createOffer();
-                await pc.setLocalDescription(offer);
-
-                // 通过HTTP将offer发送到服务器
-                const offerResponse = await fetch('/offer', {
-                    method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json'
-                    },
-                    body: JSON.stringify({
-                        type: 'offer',
-                        sdp: offer.sdp
-                    })
+                    };
+                })
+                .catch(function(err) {
+                    console.error('Error accessing microphone:', err);
+                    document.getElementById('status').textContent = 'Microphone access denied';
                 });
-
-                if (!offerResponse.ok) {
-                    throw new Error(`HTTP error! status: ${offerResponse.status}`);
-                }
-
-                console.log('Offer sent successfully');
-                statusDiv.textContent = 'Offer已发送，等待Answer...';
-
-                // 轮询获取Answer
-                answerPollingInterval = setInterval(async () => {
-                    try {
-                        const answerResponse = await fetch('/answer');
-                        if (answerResponse.ok) {
-                            const msg = await answerResponse.json();
-                            if (msg.type === 'answer') {
-                                // 设置远程描述
-                                await pc.setRemoteDescription(new RTCSessionDescription(msg));
-                                console.log('Answer received and set');
-                                statusDiv.textContent = '已连接到服务器';
-                                stopButton.disabled = false;
-                                isStreaming = true;
-                                // 停止轮询
-                                clearInterval(answerPollingInterval);
-                            }
-                        } else if (answerResponse.status !== 404) {
-                            // 404 是预期的，表示 answer 还没准备好
-                            console.error('Error fetching answer:', answerResponse.status);
-                        }
-                    } catch (error) {
-                        console.error('Error polling for answer:', error);
-                    }
-                }, 500); // 每500毫秒轮询一次
-
-            } catch (error) {
-                console.error('启动流时出错:', error);
-                statusDiv.textContent = '错误: ' + error.message;
-                startButton.disabled = false;
-                // 清理可能已经开始的轮询
-                if (answerPollingInterval) {
-                    clearInterval(answerPollingInterval);
-                }
-            }
         }
 
-        function stopStreaming() {
-            // 更新UI
-            stopButton.disabled = true;
-            statusDiv.textContent = '停止流传输中...';
-
-            // 停止轮询
-            if (answerPollingInterval) {
-                clearInterval(answerPollingInterval);
+        function stopRecording() {
+            if (scriptProcessor) {
+                scriptProcessor.disconnect();
             }
-
-            // 停止本地流轨道
-            if (localStream) {
-                localStream.getTracks().forEach(track => track.stop());
-                localStream = null;
+            if (microphone) {
+                microphone.disconnect();
             }
-
-            // 关闭对等连接
-            if (pc) {
-                pc.close();
-                pc = null;
+            if (audioContext) {
+                audioContext.close();
             }
+            if (ws) {
+                ws.close();
+            }
+            
+            document.getElementById('startBtn').disabled = false;
+            document.getElementById('stopBtn').disabled = true;
+            document.getElementById('status').textContent = 'Recording stopped';
+        }
 
-            // 更新状态
-            statusDiv.textContent = '未连接';
-            startButton.disabled = false;
-            isStreaming = false;
+        // 将 Float32Array 转换为 PCM16 (Int16Array)
+        function convertFloat32ToPCM16(float32Array) {
+            const buffer = new ArrayBuffer(float32Array.length * 2);
+            const view = new DataView(buffer);
+            
+            for (let i = 0; i < float32Array.length; i++) {
+                const s = Math.max(-1, Math.min(1, float32Array[i]));
+                view.setInt16(i * 2, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
+            }
+            
+            return buffer;
         }
     </script>
 </body>
-
 </html>

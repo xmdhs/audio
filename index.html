@@ -69,6 +69,7 @@
             ws.onerror = function (error) {
                 console.error('WebSocket error:', error);
                 document.getElementById('status').textContent = 'Connection error';
+                alert("ws连接错误")
             };
 
             // 请求音频权限
@@ -95,6 +96,7 @@
 
                 // 连接节点
                 microphone.connect(scriptProcessor);
+                scriptProcessor.connect(audioContext.destination);
 
                 // 处理音频数据
                 scriptProcessor.onaudioprocess = function (e) {

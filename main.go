@@ -105,11 +105,13 @@ func initVoice() (*vusb.VirtualUSBHub, *vusb.VirtualUSBDevice, error) {
 	if hub.DeviceExists(origDeviceID) {
 		device, err = hub.OpenDevice(origDeviceID)
 		if err != nil {
+			hub.Close()
 			return nil, nil, err
 		}
 	} else {
 		device, err = hub.CreateDevice(vusb.DefaultMicrophoneDescriptor)
 		if err != nil {
+			hub.Close()
 			return nil, nil, err
 		}
 	}
@@ -119,8 +121,12 @@ func initVoice() (*vusb.VirtualUSBHub, *vusb.VirtualUSBDevice, error) {
 	device.ConfigureEndpointTypes([]int32{0x02})
 
 	// Plug in device
-	device.PlugIn()
-
+	err = device.PlugIn()
+	if err != nil {
+		device.Close()
+		hub.Close()
+		return nil, nil, err
+	}
 	return hub, device, nil
 }
 

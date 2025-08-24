@@ -67,7 +67,10 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 				log.Println("长度错误")
 				continue
 			}
-			device.SubmitAudioData(buf)
+			_, err = device.SubmitAudioData(buf)
+			if err != nil {
+				log.Println("写入音频设备错误:", err)
+			}
 		}
 
 	}()

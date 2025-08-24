@@ -744,7 +744,7 @@ func (device *VirtualUSBDevice) SubmitAudioData(data []byte) (bool, error) {
 		}
 	}
 
-	err = 	(device.hubHandle, overlapped, &bytesReturned, true)
+	err = windows.GetOverlappedResult(device.hubHandle, overlapped, &bytesReturned, true)
 	if err != nil {
 		// Silently ignore error like the original code
 	}

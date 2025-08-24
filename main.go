@@ -84,19 +84,19 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func initVoice() (*vusb.Hub, *vusb.Device, error) {
+func initVoice() (*vusb.VirtualUSBHub, *vusb.VirtualUSBDevice, error) {
 	// Check if driver is installed
 	if !vusb.IsDriverInstalled() {
 		log.Fatal("Virtual USB driver is not installed")
 	}
 
 	// Create hub
-	hub, err := vusb.NewHub()
+	hub, err := vusb.NewVirtualUSBHub()
 	if err != nil {
 		return nil, nil, err
 	}
 	// Create or open device
-	var device *vusb.Device
+	var device *vusb.VirtualUSBDevice
 	origDeviceID := 1
 
 	if hub.DeviceExists(origDeviceID) {
@@ -105,7 +105,7 @@ func initVoice() (*vusb.Hub, *vusb.Device, error) {
 			return nil, nil, err
 		}
 	} else {
-		device, err = hub.CreateDevice()
+		device, err = hub.CreateDevice(vusb.DefaultMicrophoneDescriptor)
 		if err != nil {
 			return nil, nil, err
 		}

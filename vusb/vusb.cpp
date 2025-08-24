@@ -101,7 +101,10 @@ bool vusb_device_submit_audio_data(VirtualUSBDevice* device, const uint8_t* data
         auto d = reinterpret_cast<parsec::vusb::VirtualUSBDevice*>(device);
         std::vector<uint8_t> audio_data(data, data + size);
         return d->submit_audio_data(audio_data);
-    } catch (...) {
+    } catch (const std::exception& e) {
+        printf("submit_audio_data: %s\n", e.what());
+        return false;
+    }  catch (...) {
         return false;
     }
 }

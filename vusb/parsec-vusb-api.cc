@@ -85,7 +85,7 @@ static void vusb_ioctl_in_out(HANDLE handle, DWORD code,
   if (!GetOverlappedResult(handle, &overlapped, &bytes_returned, TRUE)) {
     DWORD error = GetLastError();
     CloseHandle(overlapped.hEvent);
-    throw VUSBError("GetOverlappedResult failed.", error);
+    //throw VUSBError("GetOverlappedResult failed.", error);
   }
 
   CloseHandle(overlapped.hEvent);
@@ -456,8 +456,8 @@ bool VirtualUSBDevice::submit_audio_data(const std::vector<uint8_t> &data) {
 
     if (!GetOverlappedResult(_hub_handle, &overlapped, &bytes_returned, TRUE)) {
       CloseHandle(overlapped.hEvent);
-      throw VUSBError("Submit audio GetOverlappedResult failed.",
-                      GetLastError());
+      //throw VUSBError("Submit audio GetOverlappedResult failed.",
+      //                GetLastError());
     }
     CloseHandle(overlapped.hEvent);
 

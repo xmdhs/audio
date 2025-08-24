@@ -77,7 +77,9 @@
                     echoCancellation: true,
                     noiseSuppression: true,
                     autoGainControl: true,
-                    channelCount: 1
+                    channelCount: 1,
+                    sampleRate: 48000,
+                    sampleSize: 16
                 }
             }).then(function (stream) {
                 document.getElementById('startBtn').disabled = true;
@@ -93,7 +95,6 @@
 
                 // 连接节点
                 microphone.connect(scriptProcessor);
-                scriptProcessor.connect(audioContext.destination);
 
                 // 处理音频数据
                 scriptProcessor.onaudioprocess = function (e) {
@@ -183,16 +184,12 @@
                 // 延迟一点时间，确保全屏生效后再显示黑屏
                 setTimeout(() => {
                     blackOverlay.style.display = 'block';
-                    blackOverlay.style.width = window.innerWidth + 'px';
-                    blackOverlay.style.height = window.innerHeight + 'px';
                 }, 100);
 
             } catch (err) {
                 console.warn('全屏模式无法触发:', err);
                 // fallback: 直接显示黑屏覆盖
                 blackOverlay.style.display = 'block';
-                blackOverlay.style.width = window.innerWidth + 'px';
-                blackOverlay.style.height = window.innerHeight + 'px';
             }
         }
 

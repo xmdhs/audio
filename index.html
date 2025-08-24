@@ -72,39 +72,45 @@
             };
 
             // 请求音频权限
-            navigator.mediaDevices.getUserMedia({ audio: true })
-                .then(function (stream) {
-                    document.getElementById('startBtn').disabled = true;
-                    document.getElementById('stopBtn').disabled = false;
-                    document.getElementById('status').textContent = 'Recording...';
+            navigator.mediaDevices.getUserMedia({
+                audio: {
+                    echoCancellation: true,
+                    noiseSuppression: true,
+                    autoGainControl: true,
+                    channelCount: 1
+                }
+            }).then(function (stream) {
+                document.getElementById('startBtn').disabled = true;
+                document.getElementById('stopBtn').disabled = false;
+                document.getElementById('status').textContent = 'Recording...';
 
-                    // 创建音频上下文
-                    audioContext = new (window.AudioContext || window.webkitAudioContext)();
-                    microphone = audioContext.createMediaStreamSource(stream);
+                // 创建音频上下文
+                audioContext = new (window.AudioContext || window.webkitAudioContext)();
+                microphone = audioContext.createMediaStreamSource(stream);
 
-                    // 创建 ScriptProcessorNode（在实际应用中建议使用 AudioWorklet）
-                    scriptProcessor = audioContext.createScriptProcessor(2048, 1, 1);
+                // 创建 ScriptProcessorNode（在实际应用中建议使用 AudioWorklet）
+                scriptProcessor = audioContext.createScriptProcessor(2048, 1, 1);
 
-                    // 连接节点
-                    microphone.connect(scriptProcessor);
-                    scriptProcessor.connect(audioContext.destination);
+                // 连接节点
+                microphone.connect(scriptProcessor);
+                scriptProcessor.connect(audioContext.destination);
 
-                    // 处理音频数据
-                    scriptProcessor.onaudioprocess = function (e) {
-                        if (ws.readyState === WebSocket.OPEN) {
-                            // 获取左声道数据
-                            const inputData = e.inputBuffer.getChannelData(0);
+                // 处理音频数据
+                scriptProcessor.onaudioprocess = function (e) {
+                    if (ws.readyState === WebSocket.OPEN) {
+                        // 获取左声道数据
+                        const inputData = e.inputBuffer.getChannelData(0);
 
-                            // 转换为 PCM16
-                            const pcmData = convertFloat32ToPCM16(inputData);
+                        // 转换为 PCM16
+                        const pcmData = convertFloat32ToPCM16(inputData);
 
-                            // 发送 PCM 数据
-                            ws.send(pcmData);
-                        }
-                    };
-                    requestWakeLock();
-                    enableBlackScreenFull()
-                })
+                        // 发送 PCM 数据
+                        ws.send(pcmData);
+                    }
+                };
+                requestWakeLock();
+                enableBlackScreenFull()
+            })
                 .catch(function (err) {
                     console.error('Error accessing microphone:', err);
                     document.getElementById('status').textContent = 'Microphone access denied';

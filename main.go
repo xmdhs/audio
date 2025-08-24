@@ -5,7 +5,7 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -18,11 +18,13 @@ var upgrader = websocket.Upgrader{
 	},
 }
 
-var mu = sync.Mutex{}
+var use = atomic.Bool{}
 
 func handleWebSocket(w http.ResponseWriter, r *http.Request) {
-	mu.Lock()
-	defer mu.Unlock()
+	if !use.CompareAndSwap(false, true) {
+		http.Error(w, "In use", 400)
+		return
+	}
 
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {

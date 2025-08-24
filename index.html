@@ -20,6 +20,11 @@
 
 <body>
     <h1>Audio Capture and Streaming</h1>
+    <div>
+        <label for="serverAddr">Server Address:</label>
+        <input type="text" id="serverAddr" size="30">
+        <button id="saveBtn">Save</button>
+    </div>
     <button id="startBtn">Start Recording</button>
     <button id="stopBtn" disabled>Stop Recording</button>
     <div id="status">Not recording</div>
@@ -32,12 +37,30 @@
         let scriptProcessor;
         let microphone;
 
+        const serverAddrInput = document.getElementById('serverAddr');
+        const savedAddr = localStorage.getItem('serverAddr');
+        if (savedAddr) {
+            serverAddrInput.value = savedAddr;
+        } else {
+            serverAddrInput.value = `ws://${window.location.hostname}:8080/ws`;
+        }
+
+        document.getElementById('saveBtn').addEventListener('click', () => {
+            localStorage.setItem('serverAddr', serverAddrInput.value);
+            alert('Server address saved!');
+        });
+
         document.getElementById('startBtn').addEventListener('click', startRecording);
         document.getElementById('stopBtn').addEventListener('click', stopRecording);
 
         function startRecording() {
             // 连接到 WebSocket 服务器
-            ws = new WebSocket('ws://192.168.50.124:8080/ws');
+            const serverAddr = serverAddrInput.value;
+            if (!serverAddr) {
+                alert('Please enter a server address.');
+                return;
+            }
+            ws = new WebSocket(serverAddr);
 
             ws.onopen = function () {
                 document.getElementById('status').textContent = 'Connected to server';

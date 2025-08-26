@@ -32,10 +32,12 @@
 
     <script>
         let ws;
-        let mediaRecorder;
         let audioContext;
-        let scriptProcessor;
         let microphone;
+        // 使用 recorderNode 替代 scriptProcessor
+        let recorderNode;
+        // 用于存储临时的 worklet URL
+        let workletURL;
 
         const serverAddrInput = document.getElementById('serverAddr');
         const savedAddr = localStorage.getItem('serverAddr');
@@ -53,8 +55,48 @@
         document.getElementById('startBtn').addEventListener('click', startRecording);
         document.getElementById('stopBtn').addEventListener('click', stopRecording);
 
-        function startRecording() {
-            // 连接到 WebSocket 服务器
+        // ** 步骤 1: 将 AudioWorklet Processor 的代码定义为字符串 **
+        // 这部分代码将在一个独立的音频线程中运行
+        const workletCode = `
+            class RecorderProcessor extends AudioWorkletProcessor {
+                // process 方法是核心，音频数据会源源不断地流入这里
+                process(inputs, outputs, parameters) {
+                    // inputs[0] 是第一个输入源
+                    // inputs[0][0] 是该输入源的第一个声道（我们是单声道）
+                    // 这是一个 Float32Array
+                    const inputData = inputs[0][0];
+
+                    if (inputData) {
+                        // 将 32位浮点数 转换为 16位PCM整数
+                        const pcmData = this.convertFloat32ToPCM16(inputData);
+                        
+                        // 通过 port 将处理好的数据发送回主线程
+                        // 第二个参数 [pcmData.buffer] 是一个 Transferable Object，
+                        // 它可以无损耗、高效率地将数据所有权从 worklet 转移到主线程
+                        this.port.postMessage(pcmData.buffer);
+                    }
+                    
+                    // 返回 true 表示该处理器应继续处理下一块音频数据
+                    return true;
+                }
+
+                convertFloat32ToPCM16(float32Array) {
+                    const buffer = new Int16Array(float32Array.length);
+                    for (let i = 0; i < float32Array.length; i++) {
+                        const s = Math.max(-1, Math.min(1, float32Array[i]));
+                        // 将浮点数 [-1, 1] 映射到 16位整数 [-32768, 32767]
+                        buffer[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
+                    }
+                    return buffer;
+                }
+            }
+            
+            // 注册这个处理器，给它一个名字 'recorder-processor'
+            registerProcessor('recorder-processor', RecorderProcessor);
+        `;
+
+        // startRecording 函数需要变成 async，因为加载 worklet 是异步操作
+        async function startRecording() {
             const serverAddr = serverAddrInput.value;
             if (!serverAddr) {
                 alert('Please enter a server address.');
@@ -69,89 +111,94 @@
             ws.onerror = function (error) {
                 console.error('WebSocket error:', error);
                 document.getElementById('status').textContent = 'Connection error';
-                alert("ws连接错误")
+                alert("ws连接错误");
+                stopRecording(); // 连接失败时也应该停止
             };
 
-            // 请求音频权限
-            navigator.mediaDevices.getUserMedia({
-                audio: {
-                    echoCancellation: true,
-                    noiseSuppression: false,
-                    autoGainControl: true,
-                    channelCount: 1,
-                    sampleRate: 48000,
-                    sampleSize: 16
-                }
-            }).then(function (stream) {
+            try {
+                const stream = await navigator.mediaDevices.getUserMedia({
+                    audio: {
+                        echoCancellation: true,
+                        noiseSuppression: false,
+                        autoGainControl: true,
+                        channelCount: 1,
+                        sampleRate: 48000,
+                        sampleSize: 16
+                    }
+                });
+
                 document.getElementById('startBtn').disabled = true;
                 document.getElementById('stopBtn').disabled = false;
                 document.getElementById('status').textContent = 'Recording...';
 
-                // 创建音频上下文
-                audioContext = new (window.AudioContext || window.webkitAudioContext)();
+                audioContext = new (window.AudioContext || window.webkitAudioContext)({
+                    sampleRate: 48000 // 建议 AudioContext 的采样率和请求的采样率保持一致
+                });
                 microphone = audioContext.createMediaStreamSource(stream);
 
-                // 创建 ScriptProcessorNode（在实际应用中建议使用 AudioWorklet）
-                scriptProcessor = audioContext.createScriptProcessor(2048, 1, 1);
+                // ** 步骤 2: 将字符串代码转换为 Blob 和 URL **
+                const blob = new Blob([workletCode], { type: 'application/javascript' });
+                workletURL = URL.createObjectURL(blob);
 
-                // 连接节点
-                microphone.connect(scriptProcessor);
-                scriptProcessor.connect(audioContext.destination);
+                // ** 步骤 3: 加载 AudioWorklet 模块并创建节点 **
+                await audioContext.audioWorklet.addModule(workletURL);
+                recorderNode = new AudioWorkletNode(audioContext, 'recorder-processor');
 
-                // 处理音频数据
-                scriptProcessor.onaudioprocess = function (e) {
-                    if (ws.readyState === WebSocket.OPEN) {
-                        // 获取左声道数据
-                        const inputData = e.inputBuffer.getChannelData(0);
-
-                        // 转换为 PCM16
-                        const pcmData = convertFloat32ToPCM16(inputData);
-
-                        // 发送 PCM 数据
+                // ** 步骤 4: 设置消息监听，接收来自 worklet 的数据 **
+                recorderNode.port.onmessage = (event) => {
+                    const pcmData = event.data; // 这就是 worklet 发送回来的 ArrayBuffer
+                    if (ws && ws.readyState === WebSocket.OPEN) {
                         ws.send(pcmData);
                     }
                 };
+
+                // 连接音频处理图：麦克风 -> 自定义录音节点
+                microphone.connect(recorderNode);
+
                 requestWakeLock();
-                enableBlackScreenFull()
-            })
-                .catch(function (err) {
-                    console.error('Error accessing microphone:', err);
-                    document.getElementById('status').textContent = 'Microphone access denied';
-                });
+                enableBlackScreenFull();
+
+            } catch (err) {
+                console.error('Error accessing microphone or setting up audio:', err);
+                document.getElementById('status').textContent = 'Microphone access denied';
+                stopRecording();
+            }
         }
 
         function stopRecording() {
-            if (scriptProcessor) {
-                scriptProcessor.disconnect();
+            if (recorderNode) {
+                recorderNode.port.onmessage = null;
+                recorderNode.disconnect();
+                recorderNode = null;
             }
             if (microphone) {
+                microphone.mediaStream.getTracks().forEach(track => track.stop());
                 microphone.disconnect();
+                microphone = null;
             }
-            if (audioContext) {
+            if (audioContext && audioContext.state !== 'closed') {
                 audioContext.close();
+                audioContext = null;
             }
             if (ws) {
                 ws.close();
+                ws = null;
             }
+            if (workletURL) {
+                URL.revokeObjectURL(workletURL);
+                workletURL = null;
+            }
+
+            releaseWakeLock();
+            if (document.fullscreenElement) {
+                document.exitFullscreen();
+            }
+            document.getElementById('blackScreenOverlay').style.display = 'none';
 
             document.getElementById('startBtn').disabled = false;
             document.getElementById('stopBtn').disabled = true;
             document.getElementById('status').textContent = 'Recording stopped';
         }
-
-        // 将 Float32Array 转换为 PCM16 (Int16Array)
-        function convertFloat32ToPCM16(float32Array) {
-            const buffer = new ArrayBuffer(float32Array.length * 2);
-            const view = new DataView(buffer);
-
-            for (let i = 0; i < float32Array.length; i++) {
-                const s = Math.max(-1, Math.min(1, float32Array[i]));
-                view.setInt16(i * 2, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
-            }
-
-            return buffer;
-        }
-
 
         let wakeLock = null;
 
@@ -159,14 +206,13 @@
             try {
                 wakeLock = await navigator.wakeLock.request('screen');
                 wakeLock.addEventListener('release', () => {
-                    console.log('Wake Lock 释放');
+                    console.log('Wake Lock released');
                 });
             } catch (err) {
-                console.error('无法获取 Wake Lock:', err);
+                console.error('Could not acquire Wake Lock:', err);
             }
         }
 
-        // 释放 Wake Lock
         function releaseWakeLock() {
             if (wakeLock) {
                 wakeLock.release();
@@ -178,23 +224,17 @@
 
         async function enableBlackScreenFull() {
             try {
-                // 尝试全屏（仅在用户触发的事件中有效，如点击按钮）
                 if (!document.fullscreenElement) {
                     await document.documentElement.requestFullscreen();
                 }
-
-                // 延迟一点时间，确保全屏生效后再显示黑屏
                 setTimeout(() => {
                     blackOverlay.style.display = 'block';
                 }, 100);
-
             } catch (err) {
-                console.warn('全屏模式无法触发:', err);
-                // fallback: 直接显示黑屏覆盖
+                console.warn('Fullscreen mode could not be enabled:', err);
                 blackOverlay.style.display = 'block';
             }
         }
-
     </script>
 </body>
 

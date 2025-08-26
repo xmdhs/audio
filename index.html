@@ -34,10 +34,11 @@
         let ws;
         let audioContext;
         let microphone;
-        // 使用 recorderNode 替代 scriptProcessor
         let recorderNode;
-        // 用于存储临时的 worklet URL
         let workletURL;
+        // 保存真实的 MediaStream，stop 时使用
+        let mediaStream = null;
+        let silentGain = null;
 
         const serverAddrInput = document.getElementById('serverAddr');
         const savedAddr = localStorage.getItem('serverAddr');
@@ -55,73 +56,65 @@
         document.getElementById('startBtn').addEventListener('click', startRecording);
         document.getElementById('stopBtn').addEventListener('click', stopRecording);
 
-        // ** 步骤 1: 将 AudioWorklet Processor 的代码定义为字符串 **
-        // 这部分代码将在一个独立的音频线程中运行
         const workletCode = `
-            class RecorderProcessor extends AudioWorkletProcessor {
-                // process 方法是核心，音频数据会源源不断地流入这里
-                process(inputs, outputs, parameters) {
-                    // inputs[0] 是第一个输入源
-                    // inputs[0][0] 是该输入源的第一个声道（我们是单声道）
-                    // 这是一个 Float32Array
-                    const inputData = inputs[0][0];
-
-                    if (inputData) {
-                        // 将 32位浮点数 转换为 16位PCM整数
-                        const pcmData = this.convertFloat32ToPCM16(inputData);
-                        
-                        // 通过 port 将处理好的数据发送回主线程
-                        // 第二个参数 [pcmData.buffer] 是一个 Transferable Object，
-                        // 它可以无损耗、高效率地将数据所有权从 worklet 转移到主线程
-                        this.port.postMessage(pcmData.buffer);
-                    }
-                    
-                    // 返回 true 表示该处理器应继续处理下一块音频数据
+        class RecorderProcessor extends AudioWorkletProcessor {
+            process(inputs, outputs, parameters) {
+                const input = inputs && inputs[0];
+                if (!input || !input[0]) {
                     return true;
                 }
-
-                convertFloat32ToPCM16(float32Array) {
-                    const buffer = new Int16Array(float32Array.length);
-                    for (let i = 0; i < float32Array.length; i++) {
-                        const s = Math.max(-1, Math.min(1, float32Array[i]));
-                        // 将浮点数 [-1, 1] 映射到 16位整数 [-32768, 32767]
-                        buffer[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
-                    }
-                    return buffer;
+                const inputData = input[0];
+                // 转换为 Int16Array（每次新建）
+                const len = inputData.length;
+                const buffer = new Int16Array(len);
+                for (let i = 0; i < len; i++) {
+                    let s = Math.max(-1, Math.min(1, inputData[i]));
+                    // 四舍五入并保证范围
+                    buffer[i] = s < 0 ? Math.max(-32768, Math.round(s * 0x8000)) : Math.min(32767, Math.round(s * 0x7FFF));
                 }
+                // 作为 Transferable 传输（提高性能）
+                this.port.postMessage(buffer.buffer, [buffer.buffer]);
+                return true;
             }
-            
-            // 注册这个处理器，给它一个名字 'recorder-processor'
-            registerProcessor('recorder-processor', RecorderProcessor);
-        `;
+        }
+        registerProcessor('recorder-processor', RecorderProcessor);
+    `;
 
-        // startRecording 函数需要变成 async，因为加载 worklet 是异步操作
         async function startRecording() {
             const serverAddr = serverAddrInput.value;
             if (!serverAddr) {
                 alert('Please enter a server address.');
                 return;
             }
-            ws = new WebSocket(serverAddr);
 
-            ws.onopen = function () {
+            ws = new WebSocket(serverAddr);
+            ws.binaryType = 'arraybuffer';
+
+            ws.onopen = () => {
                 document.getElementById('status').textContent = 'Connected to server';
+                // 等 audioContext 创建后再发送实际元数据（见下）
             };
 
-            ws.onerror = function (error) {
-                console.error('WebSocket error:', error);
+            ws.onerror = (err) => {
+                console.error('WebSocket error:', err);
                 document.getElementById('status').textContent = 'Connection error';
                 alert("ws连接错误");
-                stopRecording(); // 连接失败时也应该停止
+                stopRecording();
+            };
+
+            ws.onclose = () => {
+                console.log('WebSocket closed');
+                document.getElementById('status').textContent = 'WebSocket closed';
             };
 
             try {
-                const stream = await navigator.mediaDevices.getUserMedia({
+                mediaStream = await navigator.mediaDevices.getUserMedia({
                     audio: {
                         echoCancellation: true,
                         noiseSuppression: false,
                         autoGainControl: true,
                         channelCount: 1,
+                        // 下面两个是 hints，浏览器可能忽略
                         sampleRate: 48000,
                         sampleSize: 16
                     }
@@ -132,27 +125,33 @@
                 document.getElementById('status').textContent = 'Recording...';
 
                 audioContext = new (window.AudioContext || window.webkitAudioContext)({
-                    sampleRate: 48000 // 建议 AudioContext 的采样率和请求的采样率保持一致
+                    sampleRate: 48000
                 });
-                microphone = audioContext.createMediaStreamSource(stream);
 
-                // ** 步骤 2: 将字符串代码转换为 Blob 和 URL **
+                microphone = audioContext.createMediaStreamSource(mediaStream);
+
+                // 将 workletCode 转为 blob url 并加载
                 const blob = new Blob([workletCode], { type: 'application/javascript' });
                 workletURL = URL.createObjectURL(blob);
-
-                // ** 步骤 3: 加载 AudioWorklet 模块并创建节点 **
                 await audioContext.audioWorklet.addModule(workletURL);
+
                 recorderNode = new AudioWorkletNode(audioContext, 'recorder-processor');
 
-                // ** 步骤 4: 设置消息监听，接收来自 worklet 的数据 **
+                // 为保证处理节点持续运行，连接到一个静音的 GainNode -> destination
+                silentGain = audioContext.createGain();
+                silentGain.gain.value = 0;
+                recorderNode.connect(silentGain);
+                silentGain.connect(audioContext.destination);
+
                 recorderNode.port.onmessage = (event) => {
-                    const pcmData = event.data; // 这就是 worklet 发送回来的 ArrayBuffer
+                    // event.data 是 ArrayBuffer（来自 worklet，若使用 transfer 则已移交所有权）
+                    const pcmArrayBuffer = event.data;
                     if (ws && ws.readyState === WebSocket.OPEN) {
-                        ws.send(pcmData);
+                        ws.send(pcmArrayBuffer);
                     }
                 };
 
-                // 连接音频处理图：麦克风 -> 自定义录音节点
+                // 将麦克风连入 worklet（输入）
                 microphone.connect(recorderNode);
 
                 requestWakeLock();
@@ -168,20 +167,28 @@
         function stopRecording() {
             if (recorderNode) {
                 recorderNode.port.onmessage = null;
-                recorderNode.disconnect();
+                try { recorderNode.disconnect(); } catch (e) { }
                 recorderNode = null;
             }
             if (microphone) {
-                microphone.mediaStream.getTracks().forEach(track => track.stop());
-                microphone.disconnect();
+                try { microphone.disconnect(); } catch (e) { }
                 microphone = null;
             }
+            // 停止原始 MediaStream 的 tracks（确保麦克风释放）
+            if (mediaStream) {
+                mediaStream.getTracks().forEach(track => track.stop());
+                mediaStream = null;
+            }
+            if (silentGain) {
+                try { silentGain.disconnect(); } catch (e) { }
+                silentGain = null;
+            }
             if (audioContext && audioContext.state !== 'closed') {
-                audioContext.close();
+                audioContext.close().catch(() => { });
                 audioContext = null;
             }
             if (ws) {
-                ws.close();
+                try { ws.close(); } catch (e) { }
                 ws = null;
             }
             if (workletURL) {
@@ -191,7 +198,7 @@
 
             releaseWakeLock();
             if (document.fullscreenElement) {
-                document.exitFullscreen();
+                document.exitFullscreen().catch(() => { });
             }
             document.getElementById('blackScreenOverlay').style.display = 'none';
 
@@ -201,7 +208,6 @@
         }
 
         let wakeLock = null;
-
         async function requestWakeLock() {
             try {
                 wakeLock = await navigator.wakeLock.request('screen');
@@ -212,16 +218,14 @@
                 console.error('Could not acquire Wake Lock:', err);
             }
         }
-
         function releaseWakeLock() {
             if (wakeLock) {
-                wakeLock.release();
+                wakeLock.release().catch(() => { });
                 wakeLock = null;
             }
         }
 
         const blackOverlay = document.getElementById('blackScreenOverlay');
-
         async function enableBlackScreenFull() {
             try {
                 if (!document.fullscreenElement) {
@@ -236,6 +240,7 @@
             }
         }
     </script>
+
 </body>
 
 <style>

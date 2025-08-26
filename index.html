@@ -143,11 +143,32 @@
                 recorderNode.connect(silentGain);
                 silentGain.connect(audioContext.destination);
 
+                // 缓存和聚合数据
+                let dataBuffer = [];
+                const BUFFER_SIZE = 15; // 聚合15次数据后发送
+
                 recorderNode.port.onmessage = (event) => {
                     // event.data 是 ArrayBuffer（来自 worklet，若使用 transfer 则已移交所有权）
                     const pcmArrayBuffer = event.data;
-                    if (ws && ws.readyState === WebSocket.OPEN) {
-                        ws.send(pcmArrayBuffer);
+                    dataBuffer.push(pcmArrayBuffer);
+
+                    // 当缓冲区达到指定大小时，合并数据并发送
+                    if (dataBuffer.length >= BUFFER_SIZE) {
+                        // 合并所有缓冲区为一个 ArrayBuffer
+                        const totalLength = dataBuffer.reduce((acc, buf) => acc + buf.byteLength, 0);
+                        const mergedBuffer = new Uint8Array(totalLength);
+                        let offset = 0;
+                        for (const buf of dataBuffer) {
+                            mergedBuffer.set(new Uint8Array(buf), offset);
+                            offset += buf.byteLength;
+                        }
+
+                        if (ws && ws.readyState === WebSocket.OPEN) {
+                            ws.send(mergedBuffer.buffer);
+                        }
+
+                        // 清空缓冲区
+                        dataBuffer = [];
                     }
                 };
 

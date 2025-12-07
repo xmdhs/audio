@@ -58,22 +58,31 @@
 
         const workletCode = `
         class RecorderProcessor extends AudioWorkletProcessor {
+            constructor() {
+                super();
+                this.buffer = new Int16Array(480);  // 累积 480 个样本 = 960 字节
+                this.bufferIndex = 0;
+            }
+
             process(inputs, outputs, parameters) {
                 const input = inputs && inputs[0];
                 if (!input || !input[0]) {
                     return true;
                 }
                 const inputData = input[0];
-                // 转换为 Int16Array（每次新建）
-                const len = inputData.length;
-                const buffer = new Int16Array(len);
-                for (let i = 0; i < len; i++) {
+                for (let i = 0; i < inputData.length; i++) {
                     let s = Math.max(-1, Math.min(1, inputData[i]));
-                    // 四舍五入并保证范围
-                    buffer[i] = s < 0 ? Math.max(-32768, Math.round(s * 0x8000)) : Math.min(32767, Math.round(s * 0x7FFF));
+                    this.buffer[this.bufferIndex++] = s < 0
+                        ? Math.max(-32768, Math.round(s * 0x8000))
+                        : Math.min(32767, Math.round(s * 0x7FFF));
+
+                    if (this.bufferIndex >= 480) {
+                        // 累积够 480 样本后发送
+                        const sendBuffer = new Int16Array(this.buffer);
+                        this.port.postMessage(sendBuffer.buffer, [sendBuffer.buffer]);
+                        this.bufferIndex = 0;
+                    }
                 }
-                // 作为 Transferable 传输（提高性能）
-                this.port.postMessage(buffer.buffer, [buffer.buffer]);
                 return true;
             }
         }

@@ -2,7 +2,6 @@ package main
 
 import (
 	"fmt"
-	"io"
 	"log"
 	"net/http"
 	"sync/atomic"
@@ -42,39 +41,45 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	// 添加一个小的延迟，确保设备完全初始化
 	time.Sleep(100 * time.Millisecond)
 
-	read, writer := io.Pipe()
+	// 使用带缓冲的 channel 替代 io.Pipe，缓冲约 500ms 数据
+	audioChan := make(chan []byte, 50)
+	done := make(chan struct{})
 
 	log.Println("连接建立成功", r.RemoteAddr)
 
 	defer func() {
+		close(done)
 		device.Unplug()
 		device.Close()
 		hub.Close()
-		read.Close()
 		log.Println("关闭", r.RemoteAddr)
 	}()
 
+	// 音频数据消费协程
 	go func() {
-		buf := make([]byte, 960)
-
+		buf := make([]byte, 0, 960)
 		for {
-			n, err := io.ReadFull(read, buf)
-			if err != nil {
-				log.Println("读取错误:", err)
-				break
-			}
-			if n != 960 {
-				log.Println("长度错误")
-				continue
-			}
-			_, err = device.SubmitAudioData(buf)
-			if err != nil {
-				log.Println("写入音频设备错误:", err)
+			select {
+			case <-done:
+				return
+			case data, ok := <-audioChan:
+				if !ok {
+					return
+				}
+				buf = append(buf, data...)
+				// 累积够 960 字节后提交
+				for len(buf) >= 960 {
+					_, err := device.SubmitAudioData(buf[:960])
+					if err != nil {
+						log.Println("写入音频设备错误:", err)
+					}
+					buf = buf[960:]
+				}
 			}
 		}
-
 	}()
 
+	// WebSocket 接收循环
 	for {
 		_, p, err := conn.ReadMessage()
 		if err != nil {
@@ -82,8 +87,12 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 
-		// Submit audio data
-		writer.Write(p)
+		select {
+		case audioChan <- p:
+		default:
+			// 缓冲区满，丢弃数据并警告
+			log.Println("警告: 音频缓冲区已满，丢弃数据")
+		}
 	}
 }
 

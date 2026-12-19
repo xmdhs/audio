@@ -33,6 +33,7 @@ type BufferStats struct {
 	Underruns       uint64
 	Overflows       uint64
 	Playing         bool
+	Idle            bool
 }
 
 // AudioBuffer is a thread-safe sample-level adaptive jitter buffer with:
@@ -59,6 +60,7 @@ type AudioBuffer struct {
 	emaFillMs     float64
 	lastSkew      float64
 	playing       bool
+	idle          bool
 	fadeRemaining int
 	fadeStart     int16
 	lastOutput    int16
@@ -86,8 +88,12 @@ func (ab *AudioBuffer) resetLocked(inputSampleRate int) {
 		ab.cap = 1024
 	}
 	ab.updateThresholdsLocked()
-	ab.backlogSamples = 0
 	ab.ring = make([]int16, ab.cap)
+	ab.clearPlaybackLocked()
+}
+
+func (ab *AudioBuffer) clearPlaybackLocked() {
+	ab.backlogSamples = 0
 	ab.head = 0
 	ab.tail = 0
 	ab.count = 0
@@ -147,6 +153,26 @@ func (ab *AudioBuffer) SetInputSampleRate(sampleRate int) {
 	ab.resetLocked(sampleRate)
 }
 
+// Idle 表示 Windows 暂时不再请求音频。保留采样率、水位配置和累计统计，
+// 但不保留暂停前的声音。下一次驱动读取自动退出空闲并等待新音频预填充。
+func (ab *AudioBuffer) Idle() {
+	ab.mu.Lock()
+	defer ab.mu.Unlock()
+	if ab.idle {
+		return
+	}
+	ab.idle = true
+	ab.lastOutput = 0
+	ab.clearPlaybackLocked()
+}
+
+// UDP 重排队列在空闲期间直接丢包，仍需计入输入速率。
+func (ab *AudioBuffer) countDiscardedPCM(n int) {
+	ab.mu.Lock()
+	ab.rxBytes += uint64(n)
+	ab.mu.Unlock()
+}
+
 // WritePCM appends little-endian 16-bit mono PCM samples into the ring buffer.
 func (ab *AudioBuffer) WritePCM(pcm []byte) {
 	numSamples := len(pcm) / 2
@@ -158,6 +184,9 @@ func (ab *AudioBuffer) WritePCM(pcm []byte) {
 	defer ab.mu.Unlock()
 
 	ab.rxBytes += uint64(numSamples * 2)
+	if ab.idle {
+		return
+	}
 
 	// Writes can wrap over old samples; restore head and count after the copy.
 	overflow := ab.count+numSamples > ab.cap || numSamples == ab.cap
@@ -195,6 +224,7 @@ func (ab *AudioBuffer) ReadPCM(dst []byte) bool {
 	ab.mu.Lock()
 	defer ab.mu.Unlock()
 
+	ab.idle = false
 	ab.txBytes += uint64(outSamples * 2)
 
 	// Not prefilled yet: ramp any residual DC/lastOutput smoothly down to 0, then output silence.
@@ -334,6 +364,7 @@ func (ab *AudioBuffer) Stats() BufferStats {
 		Underruns:       ab.underruns,
 		Overflows:       ab.overflows,
 		Playing:         ab.playing,
+		Idle:            ab.idle,
 	}
 }
 

@@ -1,9 +1,8 @@
-package io.lanmic.app
+package com.xmdhs.lanmic
 
 import android.annotation.SuppressLint
 import android.media.AudioFormat
 import android.media.AudioRecord
-import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.AudioEffect
 import android.media.audiofx.AutomaticGainControl
@@ -44,7 +43,7 @@ internal class Packetizer(session: String) {
     }
 }
 
-class AudioSender(private val effects: Effects) {
+class AudioSender(private val effects: Effects, private val source: CaptureSource) {
     @Volatile var muted = false
     @Volatile private var stopped = false
     @Volatile private var socket: DatagramSocket? = null
@@ -69,7 +68,7 @@ class AudioSender(private val effects: Effects) {
         val format = AudioFormat.ENCODING_PCM_16BIT
         val minimum = AudioRecord.getMinBufferSize(RATE, channel, format)
         check(minimum > 0) { "设备不支持 48 kHz 单声道录音" }
-        val recorder = AudioRecord(MediaRecorder.AudioSource.MIC, RATE, channel, format,
+        val recorder = AudioRecord(source.id, RATE, channel, format,
             maxOf(minimum * 2, FRAME_BYTES * 4))
         val active = mutableListOf<AudioEffect>()
         val warnings = mutableListOf<String>()
@@ -82,10 +81,12 @@ class AudioSender(private val effects: Effects) {
             if (!ok) warnings.add(name)
         }
         try {
-            check(recorder.state == AudioRecord.STATE_INITIALIZED) { "麦克风初始化失败" }
-            configure("自动增益", effects.agc, AutomaticGainControl::create)
-            configure("降噪", effects.ns, NoiseSuppressor::create)
-            configure("回声消除", effects.aec, AcousticEchoCanceler::create)
+            check(recorder.state == AudioRecord.STATE_INITIALIZED) { "${source.title}无法以 48 kHz 录音，请切换录音源" }
+            if (source != CaptureSource.UNPROCESSED) {
+                configure("自动增益", effects.agc, AutomaticGainControl::create)
+                configure("降噪", effects.ns, NoiseSuppressor::create)
+                configure("回声消除", effects.aec, AcousticEchoCanceler::create)
+            }
             val warning = if (warnings.isEmpty()) "" else "未能设置：${warnings.joinToString("、")}"
             DatagramSocket().use { udp ->
                 socket = udp

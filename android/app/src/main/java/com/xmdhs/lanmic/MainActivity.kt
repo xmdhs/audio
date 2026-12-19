@@ -1,13 +1,17 @@
-package io.lanmic.app
+package com.xmdhs.lanmic
 
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.AudioManager
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
 import android.os.Build
 import android.os.Bundle
+import android.view.View
+import android.view.ViewGroup
+import android.widget.ArrayAdapter
 import android.widget.CheckBox
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -17,12 +21,18 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.isVisible
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
-import io.lanmic.app.databinding.ActivityMainBinding
+import com.xmdhs.lanmic.databinding.ActivityMainBinding
+import com.xmdhs.lanmic.databinding.ItemSourceBinding
 
 class MainActivity : AppCompatActivity() {
     private lateinit var ui: ActivityMainBinding
     private val savedReceivers by lazy { SavedReceivers(this) }
     private val prefs by lazy { getSharedPreferences("settings", MODE_PRIVATE) }
+    private val reasons by lazy {
+        val audio = requireNotNull(getSystemService(AudioManager::class.java))
+        CaptureSource.entries.associateWith { it.unavailableReason(audio) }
+    }
+    private var source = CaptureSource.MIC
     private var discovery: Discovery? = null
     private var found = emptyMap<String, Receiver>()
     private var visible = false
@@ -50,10 +60,13 @@ class MainActivity : AppCompatActivity() {
                 else -> R.id.balanced
             })
         }
+        source = CaptureSource.fromId(prefs.getInt("source", CaptureSource.MIC.id))
+            .takeIf { reasons[it] == null } ?: CaptureSource.MIC
+        ui.sourceCard.setOnClickListener { chooseSource() }
         fun effect(box: CheckBox, key: String, available: Boolean) {
             box.isEnabled = available
             box.isChecked = available && prefs.getBoolean(key, box.isChecked)
-            if (!available) box.append("（设备不支持）")
+            if (!available) box.append("（系统未提供可控接口）")
         }
         effect(ui.agc, "agc", AutomaticGainControl.isAvailable())
         effect(ui.ns, "ns", NoiseSuppressor.isAvailable())
@@ -70,6 +83,46 @@ class MainActivity : AppCompatActivity() {
         ui.stop.setOnClickListener { command(MicService.STOP) }
     }
 
+    private fun chooseSource() {
+        if (MicService.state.active) return
+        val choices = object : ArrayAdapter<CaptureSource>(this, R.layout.item_source, CaptureSource.entries) {
+            override fun areAllItemsEnabled() = false
+            override fun isEnabled(position: Int) = reasons[getItem(position)] == null
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val row = convertView?.let { ItemSourceBinding.bind(it) }
+                    ?: ItemSourceBinding.inflate(layoutInflater, parent, false)
+                val item = requireNotNull(getItem(position))
+                row.indicator.isChecked = item == source
+                row.indicator.isEnabled = isEnabled(position)
+                row.title.text = if (item == source) "${item.title} · 当前" else item.title
+                row.title.isEnabled = isEnabled(position)
+                row.apiName.text = item.name
+                row.description.text = item.description
+                row.reason.text = reasons[item]
+                row.reason.isVisible = !isEnabled(position)
+                return row.root
+            }
+        }
+        MaterialAlertDialogBuilder(this)
+            .setTitle("选择录音源")
+            .setAdapter(choices) { _, position ->
+                source = CaptureSource.entries[position]
+                prefs.edit().putInt("source", source.id).apply()
+                renderSource(false)
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun renderSource(active: Boolean) {
+        ui.sourceName.text = source.title
+        ui.sourceDetail.text = if (active) "${source.name} · 48 kHz · 单声道" else source.description
+        ui.changeSource.text = if (active) "停止后可切换" else "对比与切换  ›"
+        ui.sourceCard.isClickable = !active
+        ui.sourceCard.isFocusable = !active
+        ui.effects.isVisible = source != CaptureSource.UNPROCESSED
+    }
+
     private fun hasMic() = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 
     private fun command(action: String) {
@@ -80,6 +133,7 @@ class MainActivity : AppCompatActivity() {
         super.onStart()
         visible = true
         MicService.observer = ::render
+        renderSource(MicService.state.active)
         render(MicService.state)
     }
 
@@ -91,6 +145,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun render(state: MicState) {
+        if (ui.setup.isVisible == state.active) renderSource(state.active)
         ui.setup.isVisible = !state.active
         ui.controls.isVisible = state.active
         ui.mute.isEnabled = state.recording
@@ -157,7 +212,7 @@ class MainActivity : AppCompatActivity() {
         }
         val intent = Intent(this, MicService::class.java)
             .putExtra("ip", receiver.ip).putExtra("port", receiver.port)
-            .putExtra("mode", mode)
+            .putExtra("mode", mode).putExtra("source", source.id)
             .putExtra("agc", ui.agc.isChecked).putExtra("ns", ui.ns.isChecked).putExtra("aec", ui.aec.isChecked)
         prefs.edit().putString("ip", receiver.ip).putInt("port", receiver.port).putString("mode", mode)
             .putBoolean("agc", ui.agc.isChecked).putBoolean("ns", ui.ns.isChecked).putBoolean("aec", ui.aec.isChecked).apply()

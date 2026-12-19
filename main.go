@@ -77,6 +77,9 @@ func openMicrophone(audioBuf *AudioBuffer) (func(), error) {
 
 		var pending uint32
 		var pendingSize int
+		// 正常 URB 约每 10 ms 一次。只依据实际请求判断空闲，不依赖事件是否合并或超时。
+		const idleAfter = 150 * time.Millisecond
+		lastRequest := time.Now()
 		for {
 			select {
 			case <-done:
@@ -97,11 +100,18 @@ func openMicrophone(audioBuf *AudioBuffer) (func(), error) {
 					reportError("QueryMedia", err)
 					break
 				}
+				now := time.Now()
+				if !lastRequest.IsZero() && now.Sub(lastRequest) >= idleAfter {
+					audioBuf.Idle()
+					pending = 0
+					lastRequest = time.Time{}
+				}
 				if !ok {
 					// Queue1 已空（ERROR_NO_MORE_ITEMS / ERROR_NOT_READY）
 					break
 				}
 
+				lastRequest = now
 				pktCount := query.PacketCount
 				needBytes := int(pktCount) * vusb.BytesPerIsochPacket
 				if query.TransferBufferLength > 0 && query.TransferBufferLength < uint32(needBytes) {
@@ -179,9 +189,15 @@ func openMicrophone(audioBuf *AudioBuffer) (func(), error) {
 				default:
 				}
 
+				state := "预填充"
+				if st.Idle {
+					state = "等待 Windows 取音"
+				} else if st.Playing {
+					state = "播放中"
+				}
 				log.Printf(
-					"[状态] 播放=%v 缓冲=%.1fms(目标%.0fms) 采样率=%dHz 速率微调=%+dppm 近2秒(收=%dB/%.0fHz,URB=%d,包=%d,发=%dB,唤醒=%d,超时=%d) 累计(miss=%d,err=%d) 欠载=%d 溢出=%d",
-					st.Playing,
+					"[状态] %s 缓冲=%.1fms(目标%.0fms) 采样率=%dHz 速率微调=%+dppm 近2秒(收=%dB/%.0fHz,URB=%d,包=%d,发=%dB,唤醒=%d,超时=%d) 累计(miss=%d,err=%d) 欠载=%d 溢出=%d",
+					state,
 					st.BufferedMs,
 					st.TargetMs,
 					st.InputSampleRate,

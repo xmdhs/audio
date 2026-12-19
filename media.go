@@ -98,6 +98,21 @@ func (m *media) drain(now time.Time) {
 		return
 	}
 	st := m.audio.Stats()
+	// 空闲时不滞留乱序包，也不使用暂停期间的声音补偿恢复后的首个丢包。
+	if st.Idle {
+		m.gapSince = time.Time{}
+		m.missing = 0
+		clear(m.previous[:])
+		for m.pending() {
+			slot := &m.slots[m.next%reorderSlots]
+			if slot.valid {
+				m.audio.countDiscardedPCM(payloadSize)
+				slot.valid = false
+			}
+			m.next++
+		}
+		return
+	}
 	if m.lastChange.IsZero() {
 		m.lastChange = now
 	}

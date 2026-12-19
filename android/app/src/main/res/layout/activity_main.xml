@@ -1,4 +1,5 @@
-<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+<ScrollView xmlns:app="http://schemas.android.com/apk/res-auto"
+    xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent" android:layout_height="match_parent"
     android:clipToPadding="false" android:fillViewport="true">
     <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
@@ -8,6 +9,7 @@
         <TextView android:id="@+id/status" style="@style/Section" android:text="未连接" />
         <ProgressBar android:id="@+id/meter" style="?android:attr/progressBarStyleHorizontal"
             android:layout_width="match_parent" android:layout_height="12dp"
+            android:progressTint="?attr/colorPrimary" android:progressBackgroundTint="?attr/colorSurfaceVariant"
             android:contentDescription="输入电平" />
         <TextView android:id="@+id/stats" android:layout_width="match_parent"
             android:layout_height="wrap_content" android:layout_marginTop="6dp" />
@@ -16,6 +18,30 @@
             <Button android:id="@+id/mute" style="@style/Choice" android:text="静音" />
             <Button android:id="@+id/stop" style="@style/Choice" android:layout_marginStart="12dp" android:text="停止" />
         </LinearLayout>
+        <com.google.android.material.card.MaterialCardView
+            android:id="@+id/sourceCard" android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="14dp" android:clickable="true" android:focusable="true"
+            app:cardBackgroundColor="?attr/colorSecondaryContainer" app:cardCornerRadius="20dp"
+            app:strokeWidth="0dp" app:cardElevation="0dp">
+            <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:orientation="vertical" android:padding="16dp">
+                <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+                    android:orientation="horizontal" android:gravity="center_vertical">
+                    <TextView android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content"
+                        android:text="录音源" android:textColor="?attr/colorOnSecondaryContainer"
+                        android:textAppearance="?attr/textAppearanceLabelLarge" />
+                    <TextView android:id="@+id/changeSource" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                        android:text="对比与切换  ›" android:textColor="?attr/colorOnSecondaryContainer"
+                        android:textAppearance="?attr/textAppearanceLabelLarge" />
+                </LinearLayout>
+                <TextView android:id="@+id/sourceName" android:layout_width="match_parent" android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp" android:textAppearance="?attr/textAppearanceTitleLarge"
+                    android:textColor="?attr/colorOnSecondaryContainer" />
+                <TextView android:id="@+id/sourceDetail" android:layout_width="match_parent" android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp" android:textAppearance="?attr/textAppearanceBodyMedium"
+                    android:textColor="?attr/colorOnSecondaryContainer" />
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
         <LinearLayout android:id="@+id/setup" android:layout_width="match_parent"
             android:layout_height="wrap_content" android:orientation="vertical">
             <TextView style="@style/Section" android:text="选择接收端" />
@@ -39,13 +65,16 @@
                 <RadioButton android:id="@id/balanced" style="@style/Choice" android:text="均衡" />
                 <RadioButton android:id="@+id/stable" style="@style/Choice" android:text="稳定" />
             </RadioGroup>
-            <TextView style="@style/Section" android:text="音频处理" />
-            <CheckBox android:id="@+id/agc" android:layout_width="match_parent" android:layout_height="wrap_content"
-                android:text="自动增益" android:checked="true" />
-            <CheckBox android:id="@+id/ns" android:layout_width="match_parent" android:layout_height="wrap_content"
-                android:text="噪声抑制" />
-            <CheckBox android:id="@+id/aec" android:layout_width="match_parent" android:layout_height="wrap_content"
-                android:text="回声消除" />
+            <LinearLayout android:id="@+id/effects" android:layout_width="match_parent"
+                android:layout_height="wrap_content" android:orientation="vertical">
+                <TextView style="@style/Section" android:text="音频处理" />
+                <CheckBox android:id="@+id/agc" android:layout_width="match_parent" android:layout_height="wrap_content"
+                    android:text="自动增益" android:checked="true" />
+                <CheckBox android:id="@+id/ns" android:layout_width="match_parent" android:layout_height="wrap_content"
+                    android:text="噪声抑制" />
+                <CheckBox android:id="@+id/aec" android:layout_width="match_parent" android:layout_height="wrap_content"
+                    android:text="回声消除" />
+            </LinearLayout>
             <Button android:id="@+id/connect" android:layout_width="match_parent"
                 android:layout_height="wrap_content" android:text="连接并开启麦克风" />
             <TextView android:layout_width="match_parent" android:layout_height="wrap_content"

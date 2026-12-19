@@ -80,3 +80,37 @@ func TestRejectInvalidMedia(t *testing.T) {
 		t.Fatal("错误包影响水位")
 	}
 }
+
+func TestIdleDropsReorderAndPLCState(t *testing.T) {
+	id := []byte("test-id2")
+	a := NewAudioBuffer(48000)
+	m := newMedia(a, "balanced", id)
+	now := time.Now()
+	send := func(seq uint32) {
+		now = now.Add(10 * time.Millisecond)
+		if !m.receive(makePacket(id, seq), now) {
+			t.Fatal(seq)
+		}
+		m.drain(now)
+	}
+	send(0)
+	send(2)
+	if !m.pending() {
+		t.Fatal("未进入重排等待")
+	}
+	a.Idle()
+	m.drain(now)
+	for i := uint32(3); i < 1003; i++ {
+		send(i)
+	}
+	if m.pending() || m.previous != [payloadSize]byte{} || a.Stats().Overflows != 0 || a.Stats().RxBytes != 1002*payloadSize {
+		t.Fatal("空闲期间保留了音频或统计不正确")
+	}
+	a.ReadPCM(make([]byte, 960))
+	send(1003)
+	send(1004)
+	send(1005)
+	if st := a.Stats(); !st.Playing || st.BufferedMs != 30 || st.Underruns != 0 || m.target != 40 {
+		t.Fatalf("恢复后状态异常 %+v", st)
+	}
+}

@@ -1,4 +1,4 @@
-package io.lanmic.app
+package com.xmdhs.lanmic
 
 import android.content.Context
 import android.net.nsd.NsdManager

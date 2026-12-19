@@ -4,15 +4,15 @@ plugins {
 }
 
 android {
-    namespace = "io.lanmic.app"
+    namespace = "com.xmdhs.lanmic"
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "io.lanmic.app"
+        applicationId = "com.xmdhs.lanmic"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.1"
+        versionCode = 4
+        versionName = "1.3"
     }
 
     // 公开的共享构建签名，不用于鉴别 APK 发布者。不得复用于其他应用。

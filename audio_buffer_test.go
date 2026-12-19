@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/binary"
 	"math"
 	"sync"
@@ -289,5 +290,36 @@ func TestOverflowKeepsNewestAudio(t *testing.T) {
 	ab.ReadPCM(out)
 	if got := int16(binary.LittleEndian.Uint16(out[958:])); got != -2000 {
 		t.Fatalf("kept stale sample: %d", got)
+	}
+}
+
+func TestIdleStopsBufferingUntilNextRead(t *testing.T) {
+	a := NewAudioBuffer(48000)
+	a.SetLatency(40, 30)
+	frame := makeConstPCM(480, 12000)
+	a.WritePCM(makeConstPCM(4800, 12000))
+	if !a.ReadPCM(frame) {
+		t.Fatal("未开始播放")
+	}
+	a.Idle()
+	for range 1000 {
+		a.WritePCM(frame)
+	}
+	st := a.Stats()
+	if !st.Idle || st.Playing || st.BufferedMs != 0 || st.SkewPPM != 0 || st.Overflows != 0 || st.Underruns != 0 || st.RxBytes != 1010*960 {
+		t.Fatalf("空闲时状态异常 %+v", st)
+	}
+	silence := make([]byte, len(frame))
+	for range 3 {
+		if a.ReadPCM(frame) || !bytes.Equal(frame, silence) {
+			t.Fatal("重新取音时输出了旧音频")
+		}
+		a.WritePCM(makeConstPCM(480, -10000))
+	}
+	if !a.ReadPCM(frame) || int16(binary.LittleEndian.Uint16(frame[500:])) != -10000 {
+		t.Fatal("未按原预填充水位恢复新音频")
+	}
+	if st := a.Stats(); st.Idle || !st.Playing || st.TargetMs != 40 || st.Underruns != 0 {
+		t.Fatalf("恢复后状态异常 %+v", st)
 	}
 }

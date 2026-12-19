@@ -1,4 +1,4 @@
-package io.lanmic.app
+package com.xmdhs.lanmic
 
 import android.app.Notification
 import android.app.NotificationChannel
@@ -25,8 +25,8 @@ data class MicState(
 
 class MicService : Service() {
     companion object {
-        const val STOP = "io.lanmic.app.STOP"
-        const val MUTE = "io.lanmic.app.MUTE"
+        const val STOP = "com.xmdhs.lanmic.STOP"
+        const val MUTE = "com.xmdhs.lanmic.MUTE"
         private const val CHANNEL = "mic"
         private const val NOTIFICATION = 1
         var observer: ((MicState) -> Unit)? = null
@@ -63,7 +63,8 @@ class MicService : Service() {
                     val receiver = Receiver(intent.getStringExtra("ip")!!, intent.getIntExtra("port", 8443))
                     val effects = Effects(intent.getBooleanExtra("agc", false), intent.getBooleanExtra("ns", false),
                         intent.getBooleanExtra("aec", false))
-                    val session = Session(receiver, AudioSender(effects))
+                    val source = CaptureSource.fromId(intent.getIntExtra("source", CaptureSource.MIC.id))
+                    val session = Session(receiver, AudioSender(effects, source))
                     current = session
                     state = MicState(active = true, status = "正在连接 ${receiver.address}")
                     manager.createNotificationChannel(NotificationChannel(CHANNEL, "麦克风", NotificationManager.IMPORTANCE_LOW))

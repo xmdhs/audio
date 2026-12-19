@@ -1,0 +1,319 @@
+package main
+
+import (
+	"encoding/binary"
+	"math"
+	"sync"
+)
+
+const (
+	OutputSampleRate = 48000 // Virtual USB microphone fixed sample rate (48kHz, 16-bit mono)
+	TargetLatencyMs  = 80    // Target buffer fill level (ms)
+	PrefillLatencyMs = 60    // Minimum fill before starting / recovering from underrun (ms)
+	MaxBufferMs      = 300   // Maximum ring buffer capacity (ms)
+	FadeDurationMs   = 4     // Smooth fade-out / crossfade duration (ms)
+	FadeSamples      = OutputSampleRate * FadeDurationMs / 1000
+
+	skewDeadbandMs = 8.0 // Deadband around target latency with 0 pitch/rate adjustment
+	skewGainPerMs  = 0.00012
+	maxSkewRatio   = 0.005 // Max ±0.5% adaptive resampling for clock drift compensation
+)
+
+// BufferStats contains a point-in-time snapshot of AudioBuffer telemetry.
+type BufferStats struct {
+	BufferedMs      float64
+	TargetMs        float64
+	InputSampleRate int
+	SkewPPM         int
+	RxBytes         uint64
+	TxBytes         uint64
+	Underruns       uint64
+	Overflows       uint64
+	Playing         bool
+}
+
+// AudioBuffer is a thread-safe sample-level adaptive jitter buffer with:
+//   - Sample-rate conversion (client actual sampleRate -> 48kHz)
+//   - Adaptive micro-resampling to absorb clock drift without dropping/duplicating frames
+//   - Smooth fade-out on underrun and crossfade on recovery/trim to prevent pops/clicks
+//   - Automatic re-buffering after underrun to avoid prolonged stuttering
+type AudioBuffer struct {
+	mu sync.Mutex
+
+	inputRate int
+	ring      []int16
+	head      int
+	tail      int
+	count     int
+	cap       int
+
+	targetSamples  int
+	prefillSamples int
+
+	fracPos       float64
+	emaFillMs     float64
+	lastSkew      float64
+	playing       bool
+	fadeRemaining int
+	fadeStart     int16
+	lastOutput    int16
+
+	rxBytes   uint64
+	txBytes   uint64
+	underruns uint64
+	overflows uint64
+}
+
+// NewAudioBuffer creates an adaptive jitter buffer configured for the given initial input sample rate.
+func NewAudioBuffer(inputSampleRate int) *AudioBuffer {
+	if inputSampleRate < 8000 || inputSampleRate > 192000 {
+		inputSampleRate = OutputSampleRate
+	}
+	ab := &AudioBuffer{}
+	ab.resetLocked(inputSampleRate)
+	return ab
+}
+
+func (ab *AudioBuffer) resetLocked(inputSampleRate int) {
+	ab.inputRate = inputSampleRate
+	ab.cap = inputSampleRate * MaxBufferMs / 1000
+	if ab.cap < 1024 {
+		ab.cap = 1024
+	}
+	ab.targetSamples = inputSampleRate * TargetLatencyMs / 1000
+	ab.prefillSamples = inputSampleRate * PrefillLatencyMs / 1000
+	if ab.prefillSamples < 1 {
+		ab.prefillSamples = 1
+	}
+	ab.ring = make([]int16, ab.cap)
+	ab.head = 0
+	ab.tail = 0
+	ab.count = 0
+	ab.fracPos = 0
+	ab.emaFillMs = float64(TargetLatencyMs)
+	ab.lastSkew = 0
+	ab.playing = false
+	ab.startFadeLocked()
+}
+
+// SetInputSampleRate updates the client's actual capture sample rate.
+// Resets buffered samples if the rate changed.
+func (ab *AudioBuffer) SetInputSampleRate(sampleRate int) {
+	if sampleRate < 8000 || sampleRate > 192000 {
+		return
+	}
+	ab.mu.Lock()
+	defer ab.mu.Unlock()
+
+	if ab.inputRate == sampleRate {
+		return
+	}
+	ab.resetLocked(sampleRate)
+}
+
+// WritePCM appends little-endian 16-bit mono PCM samples into the ring buffer.
+func (ab *AudioBuffer) WritePCM(pcm []byte) {
+	numSamples := len(pcm) / 2
+	if numSamples == 0 {
+		return
+	}
+
+	ab.mu.Lock()
+	defer ab.mu.Unlock()
+
+	ab.rxBytes += uint64(numSamples * 2)
+
+	// If a single write exceeds capacity, keep only the newest cap samples.
+	if numSamples >= ab.cap {
+		offset := (numSamples - ab.cap) * 2
+		pcm = pcm[offset:]
+		numSamples = ab.cap
+		ab.head = 0
+		ab.tail = 0
+		ab.count = 0
+		ab.fracPos = 0
+		ab.overflows++
+		ab.startFadeLocked()
+	} else if ab.count+numSamples > ab.cap {
+		// Buffer overflow: trim oldest samples down to leave room and pull closer to target level
+		// so we don't remain stuck at the overflow cliff.
+		desiredAfterWrite := ab.targetSamples + ab.cap/4
+		if desiredAfterWrite > ab.cap {
+			desiredAfterWrite = ab.cap
+		}
+		targetBeforeWrite := desiredAfterWrite - numSamples
+		if targetBeforeWrite < 0 {
+			targetBeforeWrite = 0
+		}
+		drop := ab.count - targetBeforeWrite
+		if drop < ab.count+numSamples-ab.cap {
+			drop = ab.count + numSamples - ab.cap
+		}
+		if drop > ab.count {
+			drop = ab.count
+		}
+		ab.head = (ab.head + drop) % ab.cap
+		ab.count -= drop
+		ab.fracPos = 0
+		ab.overflows++
+		ab.startFadeLocked()
+	}
+
+	for i := 0; i < numSamples; i++ {
+		ab.ring[ab.tail] = int16(binary.LittleEndian.Uint16(pcm[i*2 : i*2+2]))
+		ab.tail++
+		if ab.tail == ab.cap {
+			ab.tail = 0
+		}
+	}
+	ab.count += numSamples
+
+	if !ab.playing && ab.count >= ab.prefillSamples {
+		ab.playing = true
+		ab.startFadeLocked()
+		ab.emaFillMs = float64(ab.count) * 1000.0 / float64(ab.inputRate)
+	}
+}
+
+// ReadPCM fills dst with 48kHz 16-bit little-endian mono PCM audio.
+// It always writes a complete click-free frame into dst (never returns internal buffer references).
+// Returns true if audio was actively playing, false if outputting silence/buffering.
+func (ab *AudioBuffer) ReadPCM(dst []byte) bool {
+	outSamples := len(dst) / 2
+	if outSamples == 0 {
+		return false
+	}
+
+	ab.mu.Lock()
+	defer ab.mu.Unlock()
+
+	ab.txBytes += uint64(outSamples * 2)
+
+	// Not prefilled yet: ramp any residual DC/lastOutput smoothly down to 0, then output silence.
+	if !ab.playing {
+		ab.writeFadeToSilence(dst, 0, outSamples)
+		return false
+	}
+
+	// Update smoothed buffer fill level (ms) and compute gentle adaptive clock-drift skew.
+	curMs := float64(ab.count) * 1000.0 / float64(ab.inputRate)
+	ab.emaFillMs = ab.emaFillMs*0.97 + curMs*0.03
+
+	errMs := ab.emaFillMs - float64(TargetLatencyMs)
+	skew := 0.0
+	if errMs > skewDeadbandMs {
+		skew = (errMs - skewDeadbandMs) * skewGainPerMs
+	} else if errMs < -skewDeadbandMs {
+		skew = (errMs + skewDeadbandMs) * skewGainPerMs
+	}
+	if skew > maxSkewRatio {
+		skew = maxSkewRatio
+	} else if skew < -maxSkewRatio {
+		skew = -maxSkewRatio
+	}
+	ab.lastSkew = skew
+
+	baseRatio := float64(ab.inputRate) / float64(OutputSampleRate)
+	step := baseRatio * (1.0 + skew)
+
+	for i := 0; i < outSamples; i++ {
+		if ab.count == 0 {
+			// Underrun: smoothly fade from lastOutput to 0 and re-enter prefill state
+			// so we rebuild a jitter cushion instead of stuttering repeatedly.
+			ab.underruns++
+			ab.playing = false
+			ab.startFadeLocked()
+			ab.fracPos = 0
+			ab.writeFadeToSilence(dst, i, outSamples)
+			return false
+		}
+
+		s0 := float64(ab.ring[ab.head])
+		var sample float64
+		if ab.fracPos == 0 || ab.count == 1 {
+			sample = s0
+		} else {
+			nextIdx := ab.head + 1
+			if nextIdx == ab.cap {
+				nextIdx = 0
+			}
+			s1 := float64(ab.ring[nextIdx])
+			sample = s0 + (s1-s0)*ab.fracPos
+		}
+
+		v := ab.fadeSampleLocked(sample)
+		binary.LittleEndian.PutUint16(dst[i*2:i*2+2], uint16(v))
+
+		ab.fracPos += step
+		adv := int(ab.fracPos)
+		if adv > 0 {
+			if adv >= ab.count {
+				ab.head = ab.tail
+				ab.count = 0
+				ab.fracPos = 0
+			} else {
+				ab.head += adv
+				if ab.head >= ab.cap {
+					ab.head -= ab.cap
+				}
+				ab.count -= adv
+				ab.fracPos -= float64(adv)
+			}
+		}
+	}
+
+	return true
+}
+
+// 淡入和淡出共用采样计数，不因 URB 边界缩短；中途切换从实际输出值重新开始。
+func (ab *AudioBuffer) startFadeLocked() {
+	ab.fadeStart = ab.lastOutput
+	ab.fadeRemaining = FadeSamples
+}
+
+func (ab *AudioBuffer) fadeSampleLocked(sample float64) int16 {
+	if ab.fadeRemaining > 0 {
+		ab.fadeRemaining--
+		weight := float64(ab.fadeRemaining) / float64(FadeSamples)
+		sample += (float64(ab.fadeStart) - sample) * weight
+	}
+	ab.lastOutput = clampInt16(sample)
+	return ab.lastOutput
+}
+
+func (ab *AudioBuffer) writeFadeToSilence(dst []byte, startIdx, totalSamples int) {
+	for startIdx < totalSamples && ab.fadeRemaining > 0 {
+		binary.LittleEndian.PutUint16(dst[startIdx*2:], uint16(ab.fadeSampleLocked(0)))
+		startIdx++
+	}
+	clear(dst[startIdx*2 : totalSamples*2])
+}
+
+// Stats returns a thread-safe snapshot of current buffer state and counters.
+func (ab *AudioBuffer) Stats() BufferStats {
+	ab.mu.Lock()
+	defer ab.mu.Unlock()
+
+	return BufferStats{
+		BufferedMs:      float64(ab.count) * 1000.0 / float64(ab.inputRate),
+		TargetMs:        float64(TargetLatencyMs),
+		InputSampleRate: ab.inputRate,
+		SkewPPM:         int(math.Round(ab.lastSkew * 1_000_000)),
+		RxBytes:         ab.rxBytes,
+		TxBytes:         ab.txBytes,
+		Underruns:       ab.underruns,
+		Overflows:       ab.overflows,
+		Playing:         ab.playing,
+	}
+}
+
+func clampInt16(v float64) int16 {
+	r := math.Round(v)
+	if r > 32767 {
+		return 32767
+	}
+	if r < -32768 {
+		return -32768
+	}
+	return int16(r)
+}

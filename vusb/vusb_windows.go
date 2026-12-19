@@ -2,6 +2,7 @@ package vusb
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"syscall"
 	"unsafe"
@@ -15,24 +16,83 @@ const (
 	IOCTL_CONFIGURE_ENDPOINTS       = 0x2aa808
 	IOCTL_CONFIGURE_ENDPOINT_TYPES  = 0x2aa81c
 	IOCTL_PLUG_IN_DEVICE            = 0x2aac04
+	IOCTL_UNPLUG_DEVICE             = 0x2aac08
 	IOCTL_QUERY_MEDIA               = 0x2af014
 	IOCTL_SUBMIT_AUDIO              = 0x2ab018
+
+	EndpointTypeBulkOrInterrupt uint8 = 0x01
+	EndpointTypeIsochronous     uint8 = 0x02
+
+	MaxIsochQueryPackets = 64
+	BytesPerIsochPacket  = 96 // 48kHz * 16-bit * mono * 1ms
 
 	DIGCF_PRESENT         = 0x00000002
 	DIGCF_DEVICEINTERFACE = 0x00000010
 
-	ERROR_NO_MORE_ITEMS = 259
+	ERROR_NOT_READY           = 21
+	ERROR_INSUFFICIENT_BUFFER = 122
+	ERROR_MORE_DATA           = 234
+	ERROR_NO_MORE_ITEMS       = 259
+	ERROR_NOT_FOUND           = 1168
+
+	minCompletionDelayUs = 1
+	maxCompletionDelayUs = 1000000
 )
 
 // Windows API declarations
 var (
 	setupapi = windows.NewLazySystemDLL("setupapi.dll")
+	winmm    = windows.NewLazySystemDLL("winmm.dll")
+	avrt     = windows.NewLazySystemDLL("avrt.dll")
 
 	procSetupDiGetClassDevsW             = setupapi.NewProc("SetupDiGetClassDevsW")
 	procSetupDiEnumDeviceInterfaces      = setupapi.NewProc("SetupDiEnumDeviceInterfaces")
 	procSetupDiGetDeviceInterfaceDetailW = setupapi.NewProc("SetupDiGetDeviceInterfaceDetailW")
 	procSetupDiDestroyDeviceInfoList     = setupapi.NewProc("SetupDiDestroyDeviceInfoList")
+
+	procTimeBeginPeriod = winmm.NewProc("timeBeginPeriod")
+	procTimeEndPeriod   = winmm.NewProc("timeEndPeriod")
+
+	procAvSetMmThreadCharacteristicsW   = avrt.NewProc("AvSetMmThreadCharacteristicsW")
+	procAvRevertMmThreadCharacteristics = avrt.NewProc("AvRevertMmThreadCharacteristics")
 )
+
+// EnableHighResTimer requests 1ms Windows system timer resolution and returns a cleanup function.
+func EnableHighResTimer() func() {
+	if err := procTimeBeginPeriod.Find(); err != nil {
+		return func() {}
+	}
+	r1, _, _ := procTimeBeginPeriod.Call(1)
+	if r1 != 0 {
+		return func() {}
+	}
+	return func() {
+		procTimeEndPeriod.Call(1)
+	}
+}
+
+// BoostAudioThreadPriority registers the current OS thread with Windows MMCSS ("Pro Audio").
+// Caller should invoke runtime.LockOSThread() before calling this and defer the returned cleanup.
+func BoostAudioThreadPriority() func() {
+	if err := procAvSetMmThreadCharacteristicsW.Find(); err != nil {
+		return func() {}
+	}
+	taskName, err := windows.UTF16PtrFromString("Pro Audio")
+	if err != nil {
+		return func() {}
+	}
+	var taskIndex uint32
+	handle, _, _ := procAvSetMmThreadCharacteristicsW.Call(
+		uintptr(unsafe.Pointer(taskName)),
+		uintptr(unsafe.Pointer(&taskIndex)),
+	)
+	if handle == 0 {
+		return func() {}
+	}
+	return func() {
+		procAvRevertMmThreadCharacteristics.Call(handle)
+	}
+}
 
 // DeviceInterfaceData represents SP_DEVICE_INTERFACE_DATA
 type DeviceInterfaceData struct {
@@ -58,7 +118,7 @@ var (
 	}
 )
 
-// DefaultMicrophoneDescriptor - to be filled with actual values
+// DefaultMicrophoneDescriptor defines a 48kHz 16-bit mono USB Audio Class 1.0 microphone.
 var DefaultMicrophoneDescriptor = []byte{
 	0x90, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
 	0x00, 0x00, 0x00, 0x00, 0x12, 0x01, 0x10, 0x01, 0x00, 0x00, 0x00, 0x08,
@@ -117,7 +177,7 @@ var DefaultMicrophoneDescriptor = []byte{
 	0x00, 0x07, 0x25, 0x01, 0x00, 0x00, 0x00, 0x00,
 }
 
-// VUSBError represents a virtual USB error
+// VUSBError represents a virtual USB error.
 type VUSBError struct {
 	Message   string
 	ErrorCode uint32
@@ -136,6 +196,31 @@ func NewVUSBError(message string, errorCode ...uint32) *VUSBError {
 		Message:   message,
 		ErrorCode: code,
 	}
+}
+
+func errorCodeFromErr(err error) uint32 {
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		return uint32(errno)
+	}
+	return 0
+}
+
+// IsochPacketDescriptor corresponds to USBD_ISO_PACKET_DESCRIPTOR.
+type IsochPacketDescriptor struct {
+	Offset uint32
+	Length uint32
+	Status uint32
+}
+
+// MediaQueryResult holds metadata for a pending Isochronous IN URB returned by IOCTL_QUERY_MEDIA.
+type MediaQueryResult struct {
+	RequestID            uint32
+	TransferFlags        uint32
+	TransferBufferLength uint32
+	StartFrame           uint32
+	PacketCount          uint32
+	Packets              []IsochPacketDescriptor
 }
 
 // Helper function to write data to buffer
@@ -177,88 +262,76 @@ func writeToBuffer(buffer []byte, offset int, data interface{}) error {
 	return nil
 }
 
-// vusb_ioctl performs device IO control
-func vusbIOCTL(handle windows.Handle, code uint32, buffer []byte) error {
+func vusbIOCTLWithEvent(handle, event windows.Handle, code uint32, inBuf, outBuf []byte) (uint32, error) {
 	if handle == windows.InvalidHandle {
-		return NewVUSBError("Invalid handle", 0)
+		return 0, NewVUSBError("Invalid handle", 0)
 	}
 
-	event, err := windows.CreateEvent(nil, 1, 0, nil)
-	if err != nil {
-		return NewVUSBError("Failed to create event for DeviceIoControl", uint32(err.(syscall.Errno)))
+	if event == 0 {
+		var err error
+		event, err = windows.CreateEvent(nil, 1, 0, nil)
+		if err != nil {
+			return 0, NewVUSBError("Failed to create event for DeviceIoControl", errorCodeFromErr(err))
+		}
+		defer windows.CloseHandle(event)
+	} else {
+		if err := windows.ResetEvent(event); err != nil {
+			return 0, NewVUSBError("Failed to reset event for DeviceIoControl", errorCodeFromErr(err))
+		}
 	}
-	defer windows.CloseHandle(event)
 
 	overlapped := &windows.Overlapped{
 		HEvent: event,
 	}
 
+	var inPtr *byte
+	var inLen uint32
+	if len(inBuf) > 0 {
+		inPtr = &inBuf[0]
+		inLen = uint32(len(inBuf))
+	}
+
+	var outPtr *byte
+	var outLen uint32
+	if len(outBuf) > 0 {
+		outPtr = &outBuf[0]
+		outLen = uint32(len(outBuf))
+	}
+
 	var bytesReturned uint32
-	err = windows.DeviceIoControl(
+	err := windows.DeviceIoControl(
 		handle,
 		code,
-		&buffer[0],
-		uint32(len(buffer)),
-		nil,
-		0,
+		inPtr,
+		inLen,
+		outPtr,
+		outLen,
 		&bytesReturned,
 		overlapped,
 	)
 
-	if err != nil {
-		if err != windows.ERROR_IO_PENDING {
-			return NewVUSBError("DeviceIoControl failed", uint32(err.(syscall.Errno)))
-		}
+	if err != nil && err != windows.ERROR_IO_PENDING {
+		return 0, NewVUSBError("DeviceIoControl failed", errorCodeFromErr(err))
 	}
 
 	err = windows.GetOverlappedResult(handle, overlapped, &bytesReturned, true)
 	if err != nil {
-		return NewVUSBError("GetOverlappedResult failed", uint32(err.(syscall.Errno)))
+		return bytesReturned, NewVUSBError("GetOverlappedResult failed", errorCodeFromErr(err))
 	}
 
-	return nil
+	return bytesReturned, nil
 }
 
-// vusbIOCTLInOut performs device IO control with input/output buffer
+// vusbIOCTL performs device IO control with input buffer only.
+func vusbIOCTL(handle windows.Handle, code uint32, buffer []byte) error {
+	_, err := vusbIOCTLWithEvent(handle, 0, code, buffer, nil)
+	return err
+}
+
+// vusbIOCTLInOut performs device IO control with shared input/output buffer.
 func vusbIOCTLInOut(handle windows.Handle, code uint32, buffer []byte) error {
-	if handle == windows.InvalidHandle {
-		return NewVUSBError("Invalid handle", 0)
-	}
-
-	event, err := windows.CreateEvent(nil, 1, 0, nil)
-	if err != nil {
-		return NewVUSBError("Failed to create event for DeviceIoControl", uint32(err.(syscall.Errno)))
-	}
-	defer windows.CloseHandle(event)
-
-	overlapped := &windows.Overlapped{
-		HEvent: event,
-	}
-
-	var bytesReturned uint32
-	err = windows.DeviceIoControl(
-		handle,
-		code,
-		&buffer[0],
-		uint32(len(buffer)),
-		&buffer[0],
-		uint32(len(buffer)),
-		&bytesReturned,
-		overlapped,
-	)
-
-	if err != nil {
-		if err != windows.ERROR_IO_PENDING {
-			return NewVUSBError("DeviceIoControl failed", uint32(err.(syscall.Errno)))
-		}
-	}
-
-	err = windows.GetOverlappedResult(handle, overlapped, &bytesReturned, true)
-	if err != nil {
-		// Silently ignore error like the original code
-	}
-
-	return nil
+	_, err := vusbIOCTLWithEvent(handle, 0, code, buffer, buffer)
+	return err
 }
 
 // setupDiGetClassDevs calls SetupDiGetClassDevsW
@@ -403,7 +476,7 @@ type VirtualUSBHub struct {
 func NewVirtualUSBHub() (*VirtualUSBHub, error) {
 	handle, err := openDeviceHandle(&VUSB_ADAPTER_GUID)
 	if err != nil {
-		return nil, NewVUSBError("Failed to open virtual USB hub", uint32(err.(syscall.Errno)))
+		return nil, NewVUSBError("Failed to open virtual USB hub", errorCodeFromErr(err))
 	}
 
 	return &VirtualUSBHub{
@@ -427,6 +500,17 @@ func (hub *VirtualUSBHub) CreateDevice(deviceDescriptor []byte) (*VirtualUSBDevi
 // OpenDevice opens an existing virtual USB device
 func (hub *VirtualUSBHub) OpenDevice(deviceID int) (*VirtualUSBDevice, error) {
 	return openVirtualUSBDevice(hub.handle, uint32(deviceID))
+}
+
+// UnplugDeviceByID unplugs an existing virtual USB device slot if present.
+func (hub *VirtualUSBHub) UnplugDeviceByID(deviceID int) error {
+	if hub.handle == windows.InvalidHandle {
+		return NewVUSBError("Hub handle is invalid")
+	}
+	buffer := make([]byte, 8)
+	writeToBuffer(buffer, 0, uint32(8))
+	writeToBuffer(buffer, 4, uint32(deviceID))
+	return vusbIOCTL(hub.handle, IOCTL_UNPLUG_DEVICE, buffer)
 }
 
 // DeviceExists checks if a device exists
@@ -453,10 +537,49 @@ func IsDriverInstalled() bool {
 
 // VirtualUSBDevice represents a virtual USB device
 type VirtualUSBDevice struct {
-	hubHandle          windows.Handle
-	deviceID           uint32
-	controlWaitEvent   windows.Handle
-	cancelledWaitEvent windows.Handle
+	hubHandle        windows.Handle
+	deviceID         uint32
+	controlWaitEvent windows.Handle
+	endpointEvents   map[uint8]windows.Handle
+	ioEvent          windows.Handle
+	queryBuf         []byte
+	submitBuf        []byte
+	queryPackets     []IsochPacketDescriptor
+}
+
+// CreateEvent 在命名事件已存在时同时返回可用句柄和 ERROR_ALREADY_EXISTS。
+func openNotificationEvent(name string) (windows.Handle, error) {
+	h, err := windows.CreateEvent(nil, 0, 0, windows.StringToUTF16Ptr(name))
+	if h != 0 && errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
+		return h, nil
+	}
+	return h, err
+}
+
+func initVirtualUSBDevice(hubHandle windows.Handle, deviceID uint32) (*VirtualUSBDevice, error) {
+	// Control endpoint notification event (opened by driver via ZwOpenEvent)
+	eventName := fmt.Sprintf("Global\\PcvudhcControlEndpointRequestAvailableNotification%04X", deviceID)
+	controlWaitEvent, err := openNotificationEvent(eventName)
+	if err != nil {
+		return nil, NewVUSBError("Failed to create control wait event", errorCodeFromErr(err))
+	}
+
+	ioEvent, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		windows.CloseHandle(controlWaitEvent)
+		return nil, NewVUSBError("Failed to create overlapped I/O event", errorCodeFromErr(err))
+	}
+
+	return &VirtualUSBDevice{
+		hubHandle:        hubHandle,
+		deviceID:         deviceID,
+		controlWaitEvent: controlWaitEvent,
+		endpointEvents:   make(map[uint8]windows.Handle),
+		ioEvent:          ioEvent,
+		queryBuf:         make([]byte, 29+12*MaxIsochQueryPackets),
+		submitBuf:        make([]byte, 41+12*MaxIsochQueryPackets+MaxIsochQueryPackets*BytesPerIsochPacket),
+		queryPackets:     make([]IsochPacketDescriptor, 0, MaxIsochQueryPackets),
+	}, nil
 }
 
 // newVirtualUSBDevice creates a new virtual USB device
@@ -474,93 +597,61 @@ func newVirtualUSBDevice(hubHandle windows.Handle, deviceDescriptor []byte) (*Vi
 	}
 
 	deviceID := binary.LittleEndian.Uint32(buffer[4:8])
-
-	// Create control wait event
-	eventName := fmt.Sprintf("Global\\PcvudhcControlEndpointRequestAvailableNotification%04X", deviceID)
-	controlWaitEvent, err := windows.CreateEvent(nil, 0, 0, windows.StringToUTF16Ptr(eventName))
-	if err != nil {
-		return nil, NewVUSBError("Failed to create control wait event", uint32(err.(syscall.Errno)))
-	}
-
-	// Create cancelled wait event
-	eventName = fmt.Sprintf("Global\\PcvudhcInEndpointRequestAvailableNotification%04X", deviceID)
-	cancelledWaitEvent, err := windows.CreateEvent(nil, 0, 0, windows.StringToUTF16Ptr(eventName))
-	if err != nil {
-		windows.CloseHandle(controlWaitEvent)
-		return nil, NewVUSBError("Failed to create cancelled wait event", uint32(err.(syscall.Errno)))
-	}
-
-	return &VirtualUSBDevice{
-		hubHandle:          hubHandle,
-		deviceID:           deviceID,
-		controlWaitEvent:   controlWaitEvent,
-		cancelledWaitEvent: cancelledWaitEvent,
-	}, nil
+	return initVirtualUSBDevice(hubHandle, deviceID)
 }
 
 // openVirtualUSBDevice opens an existing virtual USB device
 func openVirtualUSBDevice(hubHandle windows.Handle, deviceID uint32) (*VirtualUSBDevice, error) {
-	controlWaitEvent, err := windows.CreateEvent(nil, 1, 0, nil)
-	if err != nil {
-		return nil, NewVUSBError("Failed to create control wait event", uint32(err.(syscall.Errno)))
+	if hubHandle == windows.InvalidHandle {
+		return nil, NewVUSBError("Hub handle is invalid")
 	}
-
-	cancelledWaitEvent, err := windows.CreateEvent(nil, 1, 0, nil)
-	if err != nil {
-		windows.CloseHandle(controlWaitEvent)
-		return nil, NewVUSBError("Failed to create cancelled wait event", uint32(err.(syscall.Errno)))
-	}
-
-	return &VirtualUSBDevice{
-		hubHandle:          hubHandle,
-		deviceID:           deviceID,
-		controlWaitEvent:   controlWaitEvent,
-		cancelledWaitEvent: cancelledWaitEvent,
-	}, nil
+	return initVirtualUSBDevice(hubHandle, deviceID)
 }
 
-// Close closes the virtual USB device
+// DeviceID returns the assigned virtual USB device slot ID.
+func (device *VirtualUSBDevice) DeviceID() uint32 {
+	return device.deviceID
+}
+
+// Close releases all event handles owned by the VirtualUSBDevice.
 func (device *VirtualUSBDevice) Close() {
 	if device.controlWaitEvent != 0 {
 		windows.CloseHandle(device.controlWaitEvent)
 		device.controlWaitEvent = 0
 	}
-	if device.cancelledWaitEvent != 0 {
-		windows.CloseHandle(device.cancelledWaitEvent)
-		device.cancelledWaitEvent = 0
+	for ep, h := range device.endpointEvents {
+		if h != 0 {
+			windows.CloseHandle(h)
+		}
+		delete(device.endpointEvents, ep)
+	}
+	if device.ioEvent != 0 {
+		windows.CloseHandle(device.ioEvent)
+		device.ioEvent = 0
 	}
 	device.hubHandle = windows.InvalidHandle
 }
 
-// EndpointRequest structure for endpoint configuration
-type EndpointRequest struct {
-	TotalSize     uint32
-	DeviceID      uint32
-	EndpointCount uint8
-	// EndpointIDs follow
-}
-
-// ConfigureEndpoints configures device endpoints
+// ConfigureEndpoints configures device endpoints and creates/retains their driver notification events.
+// The driver opens these named events via ZwOpenEvent, so they must remain open for the lifetime of the device.
 func (device *VirtualUSBDevice) ConfigureEndpoints(endpointIDs []uint8) error {
 	if len(endpointIDs) == 0 {
 		return NewVUSBError("Endpoint ID list cannot be empty")
 	}
 
-	totalBufferSize := 9 + len(endpointIDs) // sizeof(EndpointRequest) - 1 + endpointIDs
+	totalBufferSize := 9 + len(endpointIDs)
 	buffer := make([]byte, totalBufferSize)
 
 	writeToBuffer(buffer, 0, uint32(totalBufferSize))
 	writeToBuffer(buffer, 4, device.deviceID)
 	writeToBuffer(buffer, 8, uint8(len(endpointIDs)))
-
 	copy(buffer[9:], endpointIDs)
 
-	err := vusbIOCTL(device.hubHandle, IOCTL_CONFIGURE_ENDPOINTS, buffer)
-	if err != nil {
+	if err := vusbIOCTL(device.hubHandle, IOCTL_CONFIGURE_ENDPOINTS, buffer); err != nil {
 		return err
 	}
 
-	// Create endpoint events
+	// Create and keep auto-reset endpoint notification events
 	for _, epID := range endpointIDs {
 		var eventName string
 		if epID&0x80 != 0 {
@@ -569,185 +660,233 @@ func (device *VirtualUSBDevice) ConfigureEndpoints(endpointIDs []uint8) error {
 			eventName = fmt.Sprintf("Global\\PcvudhcOutEndpointRequestAvailableNotification%04X%02X", device.deviceID, epID&0xFF)
 		}
 
-		hEvent, err := windows.CreateEvent(nil, 0, 0, windows.StringToUTF16Ptr(eventName))
-		if err != nil {
-			// Don't throw, just log like the original code
-			fmt.Printf("Failed to create endpoint event: %v\n", err)
-		} else {
-			windows.CloseHandle(hEvent)
+		if old, ok := device.endpointEvents[epID]; ok && old != 0 {
+			windows.CloseHandle(old)
+			delete(device.endpointEvents, epID)
 		}
+
+		hEvent, err := openNotificationEvent(eventName)
+		if err != nil {
+			return NewVUSBError(fmt.Sprintf("Failed to create endpoint event %s", eventName), errorCodeFromErr(err))
+		}
+		device.endpointEvents[epID] = hEvent
 	}
 
 	return nil
 }
 
-// EndpointTypeRequest structure for endpoint type configuration
-type EndpointTypeRequest struct {
-	TotalSize uint32
-	DeviceID  uint32
-	TypeCount uint8
-	// Types follow
-}
-
-// ConfigureEndpointTypes configures endpoint types
-func (device *VirtualUSBDevice) ConfigureEndpointTypes(endpointTypes []int32) error {
+// ConfigureEndpointTypes configures endpoint types (1 byte per endpoint: 1=Bulk/Interrupt, 2=Isochronous).
+func (device *VirtualUSBDevice) ConfigureEndpointTypes(endpointTypes []uint8) error {
 	if len(endpointTypes) == 0 {
 		return NewVUSBError("Endpoint type list cannot be empty")
 	}
 
-	totalBufferSize := 9 + len(endpointTypes)*4 // sizeof(EndpointTypeRequest) - 4 + types
+	totalBufferSize := 9 + len(endpointTypes)
 	buffer := make([]byte, totalBufferSize)
 
 	writeToBuffer(buffer, 0, uint32(totalBufferSize))
 	writeToBuffer(buffer, 4, device.deviceID)
 	writeToBuffer(buffer, 8, uint8(len(endpointTypes)))
-
-	for i, endpointType := range endpointTypes {
-		writeToBuffer(buffer, 9+i*4, endpointType)
-	}
+	copy(buffer[9:], endpointTypes)
 
 	return vusbIOCTL(device.hubHandle, IOCTL_CONFIGURE_ENDPOINT_TYPES, buffer)
 }
 
-// PlugInRequest structure for plug in/out operations
+// PlugInRequest matches the 16-byte layout expected by IOCTL_PLUG_IN_DEVICE (0x2aac04).
 type PlugInRequest struct {
-	TotalSize int32
-	DeviceID  int32
-	PlugIn    int8
-	Reserved1 int8
-	Reserved2 int16
-	Reserved3 int32
+	TotalSize         uint32
+	DeviceID          uint32
+	PersistToRegistry uint8
+	RestoreOnStartup  uint8
+	Reserved          uint16
+	DeviceType        uint32
 }
 
-// PlugIn plugs in the device
+// PlugIn attaches the virtual USB device to the virtual hub.
 func (device *VirtualUSBDevice) PlugIn() error {
 	request := PlugInRequest{
-		TotalSize: int32(unsafe.Sizeof(PlugInRequest{})),
-		DeviceID:  int32(device.deviceID),
-		PlugIn:    1,
-		Reserved3: 3,
+		TotalSize:         16,
+		DeviceID:          device.deviceID,
+		PersistToRegistry: 0, // Do not persist transient virtual mic to registry
+		RestoreOnStartup:  0,
+		DeviceType:        3, // Audio device
 	}
 
-	buffer := make([]byte, unsafe.Sizeof(request))
+	buffer := make([]byte, 16)
 	writeToBuffer(buffer, 0, request.TotalSize)
 	writeToBuffer(buffer, 4, request.DeviceID)
-	writeToBuffer(buffer, 8, uint8(request.PlugIn))
-	writeToBuffer(buffer, 9, uint8(request.Reserved1))
-	writeToBuffer(buffer, 10, request.Reserved2)
-	writeToBuffer(buffer, 12, request.Reserved3)
+	writeToBuffer(buffer, 8, request.PersistToRegistry)
+	writeToBuffer(buffer, 9, request.RestoreOnStartup)
+	writeToBuffer(buffer, 10, request.Reserved)
+	writeToBuffer(buffer, 12, request.DeviceType)
 
 	return vusbIOCTL(device.hubHandle, IOCTL_PLUG_IN_DEVICE, buffer)
 }
 
-// Unplug unplugs the device
+// Unplug detaches the virtual USB device using IOCTL_UNPLUG_DEVICE (0x2aac08).
 func (device *VirtualUSBDevice) Unplug() error {
-	request := PlugInRequest{
-		TotalSize: int32(unsafe.Sizeof(PlugInRequest{})),
-		DeviceID:  int32(device.deviceID),
-		PlugIn:    0,
-		Reserved3: 3,
-	}
+	buffer := make([]byte, 8)
+	writeToBuffer(buffer, 0, uint32(8))
+	writeToBuffer(buffer, 4, device.deviceID)
 
-	buffer := make([]byte, unsafe.Sizeof(request))
-	writeToBuffer(buffer, 0, request.TotalSize)
-	writeToBuffer(buffer, 4, request.DeviceID)
-	writeToBuffer(buffer, 8, uint8(request.PlugIn))
-	writeToBuffer(buffer, 9, uint8(request.Reserved1))
-	writeToBuffer(buffer, 10, request.Reserved2)
-	writeToBuffer(buffer, 12, request.Reserved3)
-
-	return vusbIOCTL(device.hubHandle, IOCTL_PLUG_IN_DEVICE, buffer)
+	return vusbIOCTL(device.hubHandle, IOCTL_UNPLUG_DEVICE, buffer)
 }
 
-// SubmitAudioData submits audio data to the device
-func (device *VirtualUSBDevice) SubmitAudioData(data []byte) (bool, error) {
-	if len(data) != 960 {
-		return false, NewVUSBError("Audio data must be exactly 960 bytes")
+// WaitEndpointRequest waits for the driver to signal a pending URB on the given endpoint.
+// Returns (true, nil) if signaled, (false, nil) on timeout.
+func (device *VirtualUSBDevice) WaitEndpointRequest(endpoint uint8, timeoutMs uint32) (bool, error) {
+	hEvent, ok := device.endpointEvents[endpoint]
+	if !ok || hEvent == 0 {
+		return false, NewVUSBError("Endpoint notification event not initialized")
 	}
 
-	// Query media
-	queryBuffer := make([]byte, 149)
-	writeToBuffer(queryBuffer, 0, uint32(149))
-	writeToBuffer(queryBuffer, 4, device.deviceID)
-	writeToBuffer(queryBuffer, 8, uint8(0x81)) // endpoint
-	writeToBuffer(queryBuffer, 25, uint32(10))
-
-	err := vusbIOCTLInOut(device.hubHandle, IOCTL_QUERY_MEDIA, queryBuffer)
-	if err != nil {
-		if vusbErr, ok := err.(*VUSBError); ok && vusbErr.ErrorCode == ERROR_NO_MORE_ITEMS {
-			return false, nil
+	event, err := windows.WaitForSingleObject(hEvent, timeoutMs)
+	switch event {
+	case windows.WAIT_OBJECT_0:
+		return true, nil
+	case uint32(windows.WAIT_TIMEOUT):
+		return false, nil
+	default:
+		if err != nil {
+			return false, NewVUSBError("WaitForSingleObject failed", errorCodeFromErr(err))
 		}
-		return false, err
+		return false, NewVUSBError(fmt.Sprintf("WaitForSingleObject returned unexpected status %d", event))
+	}
+}
+
+// WakeEndpoint manually signals the endpoint event to interrupt WaitEndpointRequest during shutdown.
+func (device *VirtualUSBDevice) WakeEndpoint(endpoint uint8) {
+	if hEvent, ok := device.endpointEvents[endpoint]; ok && hEvent != 0 {
+		_ = windows.SetEvent(hEvent)
+	}
+}
+
+// QueryMedia queries the next pending Isochronous IN URB from the driver's Queue1.
+// Returns (nil, false, nil) when no URB is currently pending or the endpoint is not yet active.
+func (device *VirtualUSBDevice) QueryMedia(endpoint uint8) (*MediaQueryResult, bool, error) {
+	clear(device.queryBuf)
+	writeToBuffer(device.queryBuf, 0, uint32(len(device.queryBuf)))
+	writeToBuffer(device.queryBuf, 4, device.deviceID)
+	writeToBuffer(device.queryBuf, 8, endpoint)
+	writeToBuffer(device.queryBuf, 25, uint32(MaxIsochQueryPackets))
+
+	_, err := vusbIOCTLWithEvent(device.hubHandle, device.ioEvent, IOCTL_QUERY_MEDIA, device.queryBuf, device.queryBuf)
+	if err != nil {
+		if vusbErr, ok := err.(*VUSBError); ok {
+			if vusbErr.ErrorCode == ERROR_NO_MORE_ITEMS || vusbErr.ErrorCode == ERROR_NOT_READY {
+				return nil, false, nil
+			}
+		}
+		return nil, false, err
 	}
 
-	field9 := binary.LittleEndian.Uint32(queryBuffer[9:13])
-	field19 := binary.LittleEndian.Uint32(queryBuffer[25:29])
+	reqID := binary.LittleEndian.Uint32(device.queryBuf[9:13])
+	if reqID == 0 {
+		return nil, false, nil
+	}
 
-	bufferSize := 12*field19 + 1001
-	audioBuffer := make([]byte, bufferSize)
+	packetCount := binary.LittleEndian.Uint32(device.queryBuf[25:29])
+	if packetCount == 0 || packetCount > MaxIsochQueryPackets {
+		return nil, false, fmt.Errorf("无效的等时包数量: %d", packetCount)
+	}
+
+	packets := device.queryPackets[:0]
+	for i := uint32(0); i < packetCount; i++ {
+		off := 29 + int(i)*12
+		packets = append(packets, IsochPacketDescriptor{
+			Offset: binary.LittleEndian.Uint32(device.queryBuf[off : off+4]),
+			Length: binary.LittleEndian.Uint32(device.queryBuf[off+4 : off+8]),
+			Status: binary.LittleEndian.Uint32(device.queryBuf[off+8 : off+12]),
+		})
+	}
+	device.queryPackets = packets
+
+	return &MediaQueryResult{
+		RequestID:            reqID,
+		TransferFlags:        binary.LittleEndian.Uint32(device.queryBuf[13:17]),
+		TransferBufferLength: binary.LittleEndian.Uint32(device.queryBuf[17:21]),
+		StartFrame:           binary.LittleEndian.Uint32(device.queryBuf[21:25]),
+		PacketCount:          packetCount,
+		Packets:              packets,
+	}, true, nil
+}
+
+// SubmitIsochAudio populates the queried URB with PCM audio and moves it to the driver's Queue2
+// for timed completion after completionDelayUs microseconds.
+func (device *VirtualUSBDevice) SubmitIsochAudio(endpoint uint8, query *MediaQueryResult, pcmData []byte, completionDelayUs uint64) error {
+	if query == nil || query.RequestID == 0 || query.PacketCount == 0 || query.PacketCount > MaxIsochQueryPackets {
+		return NewVUSBError("Invalid MediaQueryResult")
+	}
+
+	if completionDelayUs < minCompletionDelayUs {
+		completionDelayUs = minCompletionDelayUs
+	} else if completionDelayUs > maxCompletionDelayUs {
+		completionDelayUs = maxCompletionDelayUs
+	}
+
+	packetCount := query.PacketCount
+	dataLen := uint32(len(pcmData))
+	if query.TransferBufferLength > 0 && dataLen > query.TransferBufferLength {
+		dataLen = query.TransferBufferLength
+		pcmData = pcmData[:dataLen]
+	}
+
+	headerAndPacketsSize := 41 + 12*int(packetCount)
+	bufferSize := headerAndPacketsSize + int(dataLen)
+	if cap(device.submitBuf) < bufferSize {
+		device.submitBuf = make([]byte, bufferSize)
+	}
+	audioBuffer := device.submitBuf[:bufferSize]
+	clear(audioBuffer[:headerAndPacketsSize])
 
 	writeToBuffer(audioBuffer, 0, uint32(bufferSize))
 	writeToBuffer(audioBuffer, 4, device.deviceID)
-	writeToBuffer(audioBuffer, 8, uint8(0x81))
-	writeToBuffer(audioBuffer, 9, field9)
-	writeToBuffer(audioBuffer, 21, uint64(10000)) // timing
-	writeToBuffer(audioBuffer, 33, field19)
-	writeToBuffer(audioBuffer, 37, uint32(960))
+	writeToBuffer(audioBuffer, 8, endpoint)
+	writeToBuffer(audioBuffer, 9, query.RequestID)
+	// Offset 13 (NtStatus) = 0 (STATUS_SUCCESS), Offset 17 (UsbdStatus) = 0
+	writeToBuffer(audioBuffer, 21, completionDelayUs)
+	writeToBuffer(audioBuffer, 29, query.StartFrame)
+	writeToBuffer(audioBuffer, 33, packetCount)
+	writeToBuffer(audioBuffer, 37, dataLen)
 
-	if field19 >= 10 {
-		remaining := uint32(960)
-		for i := uint32(0); i < 10; i++ {
-			offset := 41 + i*12
-			writeToBuffer(audioBuffer, int(offset), i*96)
-
-			if i == 9 && remaining < 96 {
-				writeToBuffer(audioBuffer, int(offset+4), remaining)
-				break
+	if packetCount > 0 {
+		// Fill USBD_ISO_PACKET_DESCRIPTOR array: each 1ms packet carries 96 bytes (48 samples * 2 bytes).
+		remaining := dataLen
+		cursor := uint32(0)
+		for i := uint32(0); i < packetCount; i++ {
+			pktLen := uint32(BytesPerIsochPacket)
+			if i == packetCount-1 || pktLen > remaining {
+				pktLen = remaining
 			}
-			writeToBuffer(audioBuffer, int(offset+4), uint32(96))
-			remaining -= 96
+
+			descOff := 41 + int(i)*12
+			writeToBuffer(audioBuffer, descOff, cursor)
+			writeToBuffer(audioBuffer, descOff+4, pktLen)
+			writeToBuffer(audioBuffer, descOff+8, uint32(0))
+
+			cursor += pktLen
+			if remaining >= pktLen {
+				remaining -= pktLen
+			} else {
+				remaining = 0
+			}
 		}
-
-		audioDataOffset := 41 + 12*field19
-		copy(audioBuffer[audioDataOffset:], data)
-	} else {
-		writeToBuffer(audioBuffer, 13, uint32(0xC0000001))
-		writeToBuffer(audioBuffer, 17, uint32(0xC0000004))
+		copy(audioBuffer[headerAndPacketsSize:], pcmData)
 	}
 
-	// Submit audio with null output buffer
-	event, err := windows.CreateEvent(nil, 1, 0, nil)
-	if err != nil {
-		return false, NewVUSBError("Failed to create event for submit audio", uint32(err.(syscall.Errno)))
+	_, err := vusbIOCTLWithEvent(device.hubHandle, device.ioEvent, IOCTL_SUBMIT_AUDIO, audioBuffer, nil)
+	return err
+}
+
+// SubmitAudioData is a convenience wrapper that queries one pending URB on 0x81 and submits PCM data.
+func (device *VirtualUSBDevice) SubmitAudioData(data []byte) (bool, error) {
+	query, ok, err := device.QueryMedia(0x81)
+	if err != nil || !ok {
+		return false, err
 	}
-	defer windows.CloseHandle(event)
-
-	overlapped := &windows.Overlapped{
-		HEvent: event,
+	delayUs := uint64(query.PacketCount) * 1000
+	if err := device.SubmitIsochAudio(0x81, query, data, delayUs); err != nil {
+		return false, err
 	}
-
-	var bytesReturned uint32
-	err = windows.DeviceIoControl(
-		device.hubHandle,
-		IOCTL_SUBMIT_AUDIO,
-		&audioBuffer[0],
-		uint32(len(audioBuffer)),
-		nil,
-		0,
-		&bytesReturned,
-		overlapped,
-	)
-
-	if err != nil {
-		if err != windows.ERROR_IO_PENDING {
-			return false, NewVUSBError("Submit audio DeviceIoControl failed", uint32(err.(syscall.Errno)))
-		}
-	}
-
-	err = windows.GetOverlappedResult(device.hubHandle, overlapped, &bytesReturned, true)
-	if err != nil {
-		// Silently ignore error like the original code
-	}
-
 	return true, nil
 }

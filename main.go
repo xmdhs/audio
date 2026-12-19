@@ -1,9 +1,14 @@
+//go:build windows
+
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -13,84 +18,12 @@ import (
 )
 
 const (
-	FrameSize           = 960                      // 帧大小 (字节): 48kHz * 2 bytes * 10ms
-	FramePeriod         = 10 * time.Millisecond    // 帧周期
-	JitterBufferCap     = 15                       // 最大帧数 (150ms)
-	JitterPrefillMin    = 5                        // 预填充帧数 (50ms)
+	audioEndpoint uint8 = 0x81
 )
 
-// JitterBuffer 抖动缓冲器，用于吸收网络抖动
-type JitterBuffer struct {
-	mu          sync.Mutex
-	buffer      [][]byte // 环形缓冲区，预分配
-	head        int      // 读取位置
-	tail        int      // 写入位置
-	count       int      // 当前帧数
-	capacity    int      // 最大容量
-	prefilled   bool     // 是否完成预填充
-	prefillMin  int      // 预填充最小帧数
-	silentFrame []byte   // 静音帧 (全零)
-}
-
-// NewJitterBuffer 创建新的抖动缓冲器
-func NewJitterBuffer(capacity, prefillMin int) *JitterBuffer {
-	jb := &JitterBuffer{
-		buffer:      make([][]byte, capacity),
-		capacity:    capacity,
-		prefillMin:  prefillMin,
-		silentFrame: make([]byte, FrameSize),
-	}
-	// 预分配所有帧缓冲区，避免运行时分配
-	for i := range jb.buffer {
-		jb.buffer[i] = make([]byte, FrameSize)
-	}
-	return jb
-}
-
-// Write 写入一帧数据，满时丢弃最旧帧
-func (jb *JitterBuffer) Write(data []byte) {
-	jb.mu.Lock()
-	defer jb.mu.Unlock()
-
-	if jb.count >= jb.capacity {
-		// 缓冲区满，丢弃最旧的帧
-		jb.head = (jb.head + 1) % jb.capacity
-		jb.count--
-		log.Println("警告: 抖动缓冲区溢出，丢弃最旧帧")
-	}
-
-	copy(jb.buffer[jb.tail], data)
-	jb.tail = (jb.tail + 1) % jb.capacity
-	jb.count++
-
-	// 检查预填充状态
-	if !jb.prefilled && jb.count >= jb.prefillMin {
-		jb.prefilled = true
-		log.Println("抖动缓冲区预填充完成，开始播放")
-	}
-}
-
-// Read 读取一帧数据，空时返回静音帧
-func (jb *JitterBuffer) Read() []byte {
-	jb.mu.Lock()
-	defer jb.mu.Unlock()
-
-	// 尚未预填充完成，返回静音
-	if !jb.prefilled {
-		return jb.silentFrame
-	}
-
-	// 缓冲区空，返回静音 (欠载)
-	if jb.count == 0 {
-		log.Println("警告: 抖动缓冲区欠载，发送静音")
-		return jb.silentFrame
-	}
-
-	frame := jb.buffer[jb.head]
-	jb.head = (jb.head + 1) % jb.capacity
-	jb.count--
-
-	return frame
+type clientConfigMessage struct {
+	Type       string `json:"type"`
+	SampleRate int    `json:"sampleRate"`
 }
 
 var upgrader = websocket.Upgrader{
@@ -103,7 +36,7 @@ var use = atomic.Bool{}
 
 func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	if !use.CompareAndSwap(false, true) {
-		http.Error(w, "In use", 400)
+		http.Error(w, "In use", http.StatusBadRequest)
 		return
 	}
 	defer use.Store(false)
@@ -115,31 +48,139 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	}
 	defer conn.Close()
 
+	if tcpConn, ok := conn.UnderlyingConn().(*net.TCPConn); ok {
+		_ = tcpConn.SetNoDelay(true)
+	}
+
 	hub, device, err := initVoice()
 	if err != nil {
 		log.Print("device failed: ", err)
 		return
 	}
-	// 添加一个小的延迟，确保设备完全初始化
-	time.Sleep(100 * time.Millisecond)
 
-	// 使用抖动缓冲器替代 channel
-	jb := NewJitterBuffer(JitterBufferCap, JitterPrefillMin)
+	audioBuf := NewAudioBuffer(OutputSampleRate)
 	done := make(chan struct{})
+	var wg sync.WaitGroup
 
-	log.Println("连接建立成功", r.RemoteAddr)
+	var urbFilled atomic.Uint64
+	var urbMissed atomic.Uint64
+	var urbErrors atomic.Uint64
+	var packets, submittedBytes, signals, timeouts atomic.Uint64
+	// 在诊断协程记录错误，避免实时线程阻塞在控制台输出上。
+	driverErrors := make(chan error, 1)
+	reportError := func(op string, err error) {
+		urbErrors.Add(1)
+		select {
+		case driverErrors <- fmt.Errorf("%s: %w", op, err):
+		default:
+		}
+		// 即使通知事件一直有信号，持续出错时也要避免高优先级线程空转。
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	log.Printf("连接建立成功 %s (deviceID=%d)", r.RemoteAddr, device.DeviceID())
 
 	defer func() {
 		close(done)
-		device.Unplug()
+		device.WakeEndpoint(audioEndpoint)
+		wg.Wait()
+		if err := device.Unplug(); err != nil {
+			log.Println("拔出虚拟设备失败:", err)
+		}
 		device.Close()
 		hub.Close()
 		log.Println("关闭", r.RemoteAddr)
 	}()
 
-	// 时间驱动的音频消费协程
+	// 驱动事件驱动的音频提交协程：
+	// 监听 PcvudhcInEndpointRequestAvailableNotification 事件，有 URB 到达立即将 Queue1 全部填充到 Queue2，
+	// 交由驱动内置的 QPC 高精度定时器按 CompletionDelayUs 节拍完成，避免与外部 Ticker 抢时钟。
+	wg.Add(1)
 	go func() {
-		ticker := time.NewTicker(FramePeriod)
+		defer wg.Done()
+
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+
+		restoreTimer := vusb.EnableHighResTimer()
+		defer restoreTimer()
+
+		restorePrio := vusb.BoostAudioThreadPriority()
+		defer restorePrio()
+
+		pcmBuf := make([]byte, 10*vusb.BytesPerIsochPacket)
+
+		for {
+			select {
+			case <-done:
+				return
+			default:
+			}
+
+			// 排空驱动 Queue1 中所有待填充的 Isoch IN URB
+			for {
+				select {
+				case <-done:
+					return
+				default:
+				}
+
+				query, ok, err := device.QueryMedia(audioEndpoint)
+				if err != nil {
+					reportError("QueryMedia", err)
+					break
+				}
+				if !ok {
+					// Queue1 已空（ERROR_NO_MORE_ITEMS / ERROR_NOT_READY）
+					break
+				}
+
+				pktCount := query.PacketCount
+				needBytes := int(pktCount) * vusb.BytesPerIsochPacket
+				if query.TransferBufferLength > 0 && query.TransferBufferLength < uint32(needBytes) {
+					needBytes = int(query.TransferBufferLength)
+				}
+				if cap(pcmBuf) < needBytes {
+					pcmBuf = make([]byte, needBytes)
+				}
+				frame := pcmBuf[:needBytes]
+
+				// 仅在 QueryMedia 确实拿到 URB 后才从缓冲读取音频，避免丢帧
+				audioBuf.ReadPCM(frame)
+
+				delayUs := uint64(pktCount) * 1000
+				if err := device.SubmitIsochAudio(audioEndpoint, query, frame, delayUs); err != nil {
+					if vusbErr, ok := err.(*vusb.VUSBError); ok && vusbErr.ErrorCode == vusb.ERROR_NOT_FOUND {
+						urbMissed.Add(1)
+						continue
+					}
+					// 参数校验等错误可能使请求留在 Queue1，不能立即重复消费 PCM。
+					reportError("SubmitIsochAudio", err)
+					break
+				}
+
+				urbFilled.Add(1)
+				packets.Add(uint64(pktCount))
+				submittedBytes.Add(uint64(len(frame)))
+			}
+
+			// 超时兜底；自动重置事件可能合并多个 URB 的通知。
+			signaled, err := device.WaitEndpointRequest(audioEndpoint, 15)
+			if err != nil {
+				reportError("WaitEndpointRequest", err)
+			} else if signaled {
+				signals.Add(1)
+			} else {
+				timeouts.Add(1)
+			}
+		}
+	}()
+
+	// 低开销周期诊断日志（每 2 秒输出一次，避免热路径控制台阻塞）
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		ticker := time.NewTicker(2 * time.Second)
 		defer ticker.Stop()
 
 		for {
@@ -147,74 +188,115 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 			case <-done:
 				return
 			case <-ticker.C:
-				frame := jb.Read()
-				_, err := device.SubmitAudioData(frame)
-				if err != nil {
-					log.Println("写入音频设备错误:", err)
+				st := audioBuf.Stats()
+				select {
+				case err := <-driverErrors:
+					log.Printf("[驱动错误] %v", err)
+				default:
 				}
+				log.Printf(
+					"[状态] 播放=%v 缓冲=%.1fms(目标%.0fms) 采样率=%dHz 速率微调=%+dppm 近2秒(URB=%d,包=%d,PCM=%dB,唤醒=%d,超时=%d) 累计(miss=%d,err=%d) 欠载=%d 溢出=%d",
+					st.Playing,
+					st.BufferedMs,
+					st.TargetMs,
+					st.InputSampleRate,
+					st.SkewPPM,
+					urbFilled.Swap(0), packets.Swap(0), submittedBytes.Swap(0),
+					signals.Swap(0), timeouts.Swap(0),
+					urbMissed.Load(),
+					urbErrors.Load(),
+					st.Underruns,
+					st.Overflows,
+				)
 			}
 		}
 	}()
 
-	// WebSocket 接收循环，累积完整帧后写入 JitterBuffer
-	accumBuf := make([]byte, 0, FrameSize*2)
+	// WebSocket 接收循环（支持 JSON 握手配置与二进制 PCM 音频帧）
+	var hasCarry bool
+	var carryByte byte
+	var alignedBuf []byte
+
 	for {
-		_, p, err := conn.ReadMessage()
+		msgType, p, err := conn.ReadMessage()
 		if err != nil {
 			log.Println("read failed:", err)
 			break
 		}
 
-		accumBuf = append(accumBuf, p...)
+		if msgType == websocket.TextMessage {
+			var cfg clientConfigMessage
+			if err := json.Unmarshal(p, &cfg); err == nil && cfg.Type == "config" && cfg.SampleRate > 0 {
+				audioBuf.SetInputSampleRate(cfg.SampleRate)
+				log.Printf("收到客户端配置: sampleRate=%dHz", cfg.SampleRate)
+			}
+			continue
+		}
 
-		// 每累积够一帧就写入 JitterBuffer
-		for len(accumBuf) >= FrameSize {
-			jb.Write(accumBuf[:FrameSize])
-			accumBuf = accumBuf[FrameSize:]
+		if msgType != websocket.BinaryMessage || len(p) == 0 {
+			continue
+		}
+
+		data := p
+		if hasCarry {
+			need := len(p) + 1
+			if cap(alignedBuf) < need {
+				alignedBuf = make([]byte, need)
+			}
+			alignedBuf = alignedBuf[:need]
+			alignedBuf[0] = carryByte
+			copy(alignedBuf[1:], p)
+			data = alignedBuf
+			hasCarry = false
+		}
+
+		if len(data)%2 != 0 {
+			carryByte = data[len(data)-1]
+			hasCarry = true
+			data = data[:len(data)-1]
+		}
+
+		if len(data) > 0 {
+			audioBuf.WritePCM(data)
 		}
 	}
 }
 
 func initVoice() (*vusb.VirtualUSBHub, *vusb.VirtualUSBDevice, error) {
-	// Check if driver is installed
 	if !vusb.IsDriverInstalled() {
-		log.Fatal("Virtual USB driver is not installed")
+		return nil, nil, fmt.Errorf("virtual USB driver (ParsecVUD) is not installed")
 	}
 
-	// Create hub
 	hub, err := vusb.NewVirtualUSBHub()
 	if err != nil {
 		return nil, nil, err
 	}
-	// Create or open device
-	var device *vusb.VirtualUSBDevice
-	origDeviceID := 1
 
-	if hub.DeviceExists(origDeviceID) {
-		device, err = hub.OpenDevice(origDeviceID)
-		if err != nil {
-			hub.Close()
-			return nil, nil, err
-		}
-	} else {
-		device, err = hub.CreateDevice(vusb.DefaultMicrophoneDescriptor)
-		if err != nil {
-			hub.Close()
-			return nil, nil, err
-		}
+	// 由驱动分配槽位，不能假定槽位 1 属于本程序。
+	device, err := hub.CreateDevice(vusb.DefaultMicrophoneDescriptor)
+	if err != nil {
+		hub.Close()
+		return nil, nil, err
 	}
 
-	// Configure device
-	device.ConfigureEndpoints([]uint8{0x81})
-	device.ConfigureEndpointTypes([]int32{0x02})
-
-	// Plug in device
-	err = device.PlugIn()
-	if err != nil {
+	if err := device.ConfigureEndpoints([]uint8{audioEndpoint}); err != nil {
 		device.Close()
 		hub.Close()
 		return nil, nil, err
 	}
+
+	if err := device.ConfigureEndpointTypes([]uint8{vusb.EndpointTypeIsochronous}); err != nil {
+		device.Close()
+		hub.Close()
+		return nil, nil, err
+	}
+
+	if err := device.PlugIn(); err != nil {
+		device.Close()
+		hub.Close()
+		return nil, nil, err
+	}
+
 	return hub, device, nil
 }
 

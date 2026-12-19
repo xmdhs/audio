@@ -2,6 +2,7 @@
 <html>
 
 <head>
+    <meta charset="utf-8">
     <title>Audio Capture</title>
     <style>
         body {
@@ -15,6 +16,26 @@
             font-size: 16px;
             margin: 10px;
         }
+
+        .options {
+            margin: 12px 0;
+        }
+
+        .options label {
+            margin: 0 10px;
+            user-select: none;
+        }
+
+        #blackScreenOverlay {
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100vw;
+            height: 100vh;
+            background-color: black;
+            z-index: 9999;
+            display: none;
+        }
     </style>
 </head>
 
@@ -25,27 +46,36 @@
         <input type="text" id="serverAddr" size="30">
         <button id="saveBtn">Save</button>
     </div>
+    <div class="options">
+        <label><input type="checkbox" id="aecToggle"> Echo Cancellation</label>
+        <label><input type="checkbox" id="agcToggle" checked> Auto Gain Control</label>
+        <label><input type="checkbox" id="nsToggle"> Noise Suppression</label>
+    </div>
     <button id="startBtn">Start Recording</button>
     <button id="stopBtn" disabled>Stop Recording</button>
     <div id="status">Not recording</div>
     <div id="blackScreenOverlay"></div>
 
     <script>
-        let ws;
-        let audioContext;
-        let microphone;
-        let recorderNode;
-        let workletURL;
-        // 保存真实的 MediaStream，stop 时使用
+        let ws = null;
+        let audioContext = null;
+        let microphone = null;
+        let recorderNode = null;
+        let workletURL = null;
         let mediaStream = null;
         let silentGain = null;
+        let configSent = false;
+
+        // 限制 WebSocket 发送队列积压上限（约 200ms @ 48kHz 16-bit mono），防止弱网恢复后突发洪泛
+        const MAX_WS_BUFFERED_BYTES = 1920 * 10;
 
         const serverAddrInput = document.getElementById('serverAddr');
         const savedAddr = localStorage.getItem('serverAddr');
         if (savedAddr) {
             serverAddrInput.value = savedAddr;
         } else {
-            serverAddrInput.value = `ws://${window.location.hostname}:8080/ws`;
+            const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+            serverAddrInput.value = `${wsProto}//${window.location.hostname}:8080/ws`;
         }
 
         document.getElementById('saveBtn').addEventListener('click', () => {
@@ -60,112 +90,141 @@
         class RecorderProcessor extends AudioWorkletProcessor {
             constructor() {
                 super();
-                this.buffer = new Int16Array(480);  // 累积 480 个样本 = 960 字节
+                // 按实际采样率每 20ms 打包一次（48kHz 下为 960 样本 = 1920 字节），将发包频率减半以降低 Wi-Fi 与调度开销
+                this.frameSamples = Math.max(128, Math.round(sampleRate * 0.02));
+                this.buffer = new Int16Array(this.frameSamples);
                 this.bufferIndex = 0;
             }
 
-            process(inputs, outputs, parameters) {
+            process(inputs) {
                 const input = inputs && inputs[0];
                 if (!input || !input[0]) {
                     return true;
                 }
                 const inputData = input[0];
                 for (let i = 0; i < inputData.length; i++) {
-                    let s = Math.max(-1, Math.min(1, inputData[i]));
+                    let s = inputData[i];
+                    if (s > 1) s = 1;
+                    else if (s < -1) s = -1;
+
                     this.buffer[this.bufferIndex++] = s < 0
                         ? Math.max(-32768, Math.round(s * 0x8000))
                         : Math.min(32767, Math.round(s * 0x7FFF));
 
-                    if (this.bufferIndex >= 480) {
-                        // 累积够 480 样本后发送
-                        const sendBuffer = new Int16Array(this.buffer);
-                        this.port.postMessage(sendBuffer.buffer, [sendBuffer.buffer]);
+                    if (this.bufferIndex >= this.frameSamples) {
+                        // 直接移交当前缓冲所有权并换新缓冲，避免额外拷贝
+                        const out = this.buffer;
+                        this.buffer = new Int16Array(this.frameSamples);
                         this.bufferIndex = 0;
+                        this.port.postMessage(out.buffer, [out.buffer]);
                     }
                 }
                 return true;
             }
         }
         registerProcessor('recorder-processor', RecorderProcessor);
-    `;
+        `;
+
+        function sendAudioConfig() {
+            if (!configSent && ws && ws.readyState === WebSocket.OPEN && audioContext) {
+                ws.send(JSON.stringify({
+                    type: 'config',
+                    sampleRate: audioContext.sampleRate
+                }));
+                configSent = true;
+            }
+        }
 
         async function startRecording() {
-            const serverAddr = serverAddrInput.value;
+            const serverAddr = serverAddrInput.value.trim();
             if (!serverAddr) {
                 alert('Please enter a server address.');
                 return;
             }
 
-            ws = new WebSocket(serverAddr);
-            ws.binaryType = 'arraybuffer';
-
-            ws.onopen = () => {
-                document.getElementById('status').textContent = 'Connected to server';
-                // 等 audioContext 创建后再发送实际元数据（见下）
-            };
-
-            ws.onerror = (err) => {
-                console.error('WebSocket error:', err);
-                document.getElementById('status').textContent = 'Connection error';
-                alert("ws连接错误");
-                stopRecording();
-            };
-
-            ws.onclose = () => {
-                console.log('WebSocket closed');
-                document.getElementById('status').textContent = 'WebSocket closed';
-            };
+            const aec = document.getElementById('aecToggle').checked;
+            const agc = document.getElementById('agcToggle').checked;
+            const ns = document.getElementById('nsToggle').checked;
+            configSent = false;
 
             try {
                 mediaStream = await navigator.mediaDevices.getUserMedia({
                     audio: {
-                        echoCancellation: true,
-                        noiseSuppression: false,
-                        autoGainControl: true,
+                        echoCancellation: aec,
+                        noiseSuppression: ns,
+                        autoGainControl: agc,
                         channelCount: 1,
-                        // 下面两个是 hints，浏览器可能忽略
                         sampleRate: 48000,
                         sampleSize: 16
                     }
                 });
 
-                document.getElementById('startBtn').disabled = true;
-                document.getElementById('stopBtn').disabled = false;
-                document.getElementById('status').textContent = 'Recording...';
-
                 audioContext = new (window.AudioContext || window.webkitAudioContext)({
-                    sampleRate: 48000
+                    sampleRate: 48000,
+                    latencyHint: 'interactive'
                 });
+                if (audioContext.state === 'suspended') {
+                    await audioContext.resume();
+                }
 
-                microphone = audioContext.createMediaStreamSource(mediaStream);
-
-                // 将 workletCode 转为 blob url 并加载
                 const blob = new Blob([workletCode], { type: 'application/javascript' });
                 workletURL = URL.createObjectURL(blob);
                 await audioContext.audioWorklet.addModule(workletURL);
 
+                microphone = audioContext.createMediaStreamSource(mediaStream);
                 recorderNode = new AudioWorkletNode(audioContext, 'recorder-processor');
 
-                // 为保证处理节点持续运行，连接到一个静音的 GainNode -> destination
+                // 连接到静音 GainNode -> destination，保证 AudioWorklet 持续驱动
                 silentGain = audioContext.createGain();
                 silentGain.gain.value = 0;
                 recorderNode.connect(silentGain);
                 silentGain.connect(audioContext.destination);
 
-                recorderNode.port.onmessage = (event) => {
-                    // event.data 是 ArrayBuffer（来自 worklet，若使用 transfer 则已移交所有权）
-                    const pcmArrayBuffer = event.data;
-                    if (ws && ws.readyState === WebSocket.OPEN) {
-                        ws.send(pcmArrayBuffer);
-                    }
+                ws = new WebSocket(serverAddr);
+                ws.binaryType = 'arraybuffer';
+
+                ws.onopen = () => {
+                    sendAudioConfig();
+                    document.getElementById('status').textContent = `Recording... (${audioContext.sampleRate} Hz)`;
                 };
 
-                // 将麦克风连入 worklet（输入）
+                ws.onerror = (err) => {
+                    console.error('WebSocket error:', err);
+                    document.getElementById('status').textContent = 'Connection error';
+                    alert('ws连接错误');
+                    stopRecording();
+                };
+
+                ws.onclose = () => {
+                    console.log('WebSocket closed');
+                    if (recorderNode) {
+                        stopRecording();
+                    }
+                    document.getElementById('status').textContent = 'WebSocket closed';
+                };
+
+                recorderNode.port.onmessage = (event) => {
+                    if (!ws || ws.readyState !== WebSocket.OPEN) {
+                        return;
+                    }
+                    if (!configSent) {
+                        sendAudioConfig();
+                    }
+                    // 背压保护：发送队列积压过多时丢弃当前帧，避免恢复后积压冲垮服务端缓冲
+                    if (ws.bufferedAmount > MAX_WS_BUFFERED_BYTES) {
+                        return;
+                    }
+                    ws.send(event.data);
+                };
+
                 microphone.connect(recorderNode);
+
+                document.getElementById('startBtn').disabled = true;
+                document.getElementById('stopBtn').disabled = false;
+                document.getElementById('status').textContent = `Connecting... (${audioContext.sampleRate} Hz)`;
 
                 requestWakeLock();
                 enableBlackScreenFull();
-
             } catch (err) {
                 console.error('Error accessing microphone or setting up audio:', err);
                 document.getElementById('status').textContent = 'Microphone access denied';
@@ -174,6 +233,7 @@
         }
 
         function stopRecording() {
+            configSent = false;
             if (recorderNode) {
                 recorderNode.port.onmessage = null;
                 try { recorderNode.disconnect(); } catch (e) { }
@@ -183,7 +243,6 @@
                 try { microphone.disconnect(); } catch (e) { }
                 microphone = null;
             }
-            // 停止原始 MediaStream 的 tracks（确保麦克风释放）
             if (mediaStream) {
                 mediaStream.getTracks().forEach(track => track.stop());
                 mediaStream = null;
@@ -197,8 +256,12 @@
                 audioContext = null;
             }
             if (ws) {
-                try { ws.close(); } catch (e) { }
+                const oldWs = ws;
                 ws = null;
+                oldWs.onopen = null;
+                oldWs.onerror = null;
+                oldWs.onclose = null;
+                try { oldWs.close(); } catch (e) { }
             }
             if (workletURL) {
                 URL.revokeObjectURL(workletURL);
@@ -218,6 +281,9 @@
 
         let wakeLock = null;
         async function requestWakeLock() {
+            if (!('wakeLock' in navigator)) {
+                return;
+            }
             try {
                 wakeLock = await navigator.wakeLock.request('screen');
                 wakeLock.addEventListener('release', () => {
@@ -249,22 +315,6 @@
             }
         }
     </script>
-
 </body>
-
-<style>
-    /* CSS */
-    #blackScreenOverlay {
-        position: fixed;
-        top: 0;
-        left: 0;
-        width: 100vw;
-        height: 100vh;
-        background-color: black;
-        z-index: 9999;
-        display: none;
-        /* 默认隐藏 */
-    }
-</style>
 
 </html>

@@ -167,7 +167,7 @@
             emptyInputs = 0;
 
             try {
-                // 不强制锁定 48kHz 与 interactive 低延迟，让设备以原生硬件采样率稳定采集，由服务端 AudioBuffer 统一重采样到 48kHz
+                // 指定 48kHz 让浏览器内部重采样到设备所需的固定采样率，服务端无需再做重采样
                 mediaStream = await navigator.mediaDevices.getUserMedia({
                     audio: {
                         echoCancellation: aec,
@@ -178,6 +178,7 @@
                 });
 
                 audioContext = new (window.AudioContext || window.webkitAudioContext)({
+                    sampleRate: 48000,
                     latencyHint: 'balanced'
                 });
                 if (audioContext.state === 'suspended') {

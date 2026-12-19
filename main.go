@@ -3,66 +3,30 @@
 package main
 
 import (
-	"encoding/json"
 	"fmt"
 	"log"
-	"net"
-	"net/http"
 	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/gorilla/websocket"
 	"github.com/xmdhs/audio/vusb"
 )
 
-const (
-	audioEndpoint uint8 = 0x81
-)
+const audioEndpoint uint8 = 0x81
 
-type clientMessage struct {
-	Type          string `json:"type"`
-	SampleRate    int    `json:"sampleRate"`
-	Frames        uint64 `json:"frames"`
-	Dropped       uint64 `json:"dropped"`
-	EmptyInputs   uint64 `json:"emptyInputs"`
-	BufferedBytes uint64 `json:"bufferedBytes"`
+func main() {
+	if err := serve(openMicrophone); err != nil {
+		log.Fatal(err)
+	}
 }
 
-var upgrader = websocket.Upgrader{
-	CheckOrigin: func(r *http.Request) bool {
-		return true // 允许跨域请求
-	},
-}
-
-var use = atomic.Bool{}
-
-func handleWebSocket(w http.ResponseWriter, r *http.Request) {
-	if !use.CompareAndSwap(false, true) {
-		http.Error(w, "In use", http.StatusBadRequest)
-		return
-	}
-	defer use.Store(false)
-
-	conn, err := upgrader.Upgrade(w, r, nil)
-	if err != nil {
-		log.Print("upgrade failed: ", err)
-		return
-	}
-	defer conn.Close()
-
-	if tcpConn, ok := conn.UnderlyingConn().(*net.TCPConn); ok {
-		_ = tcpConn.SetNoDelay(true)
-	}
-
+func openMicrophone(audioBuf *AudioBuffer) (func(), error) {
 	hub, device, err := initVoice()
 	if err != nil {
-		log.Print("device failed: ", err)
-		return
+		return nil, err
 	}
-
-	audioBuf := NewAudioBuffer(OutputSampleRate)
+	log.Printf("虚拟麦克风已连接 (deviceID=%d)", device.DeviceID())
 	done := make(chan struct{})
 	var wg sync.WaitGroup
 
@@ -70,8 +34,6 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	var urbMissed atomic.Uint64
 	var urbErrors atomic.Uint64
 	var packets, submittedBytes, signals, timeouts atomic.Uint64
-	var clientFrames, clientDropped, clientEmpty atomic.Uint64
-	var clientHasStats atomic.Bool
 	// 在诊断协程记录错误，避免实时线程阻塞在控制台输出上。
 	driverErrors := make(chan error, 1)
 	reportError := func(op string, err error) {
@@ -84,9 +46,7 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		time.Sleep(2 * time.Millisecond)
 	}
 
-	log.Printf("连接建立成功 %s (deviceID=%d)", r.RemoteAddr, device.DeviceID())
-
-	defer func() {
+	stop := func() {
 		close(done)
 		device.WakeEndpoint(audioEndpoint)
 		wg.Wait()
@@ -95,9 +55,8 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		}
 		device.Close()
 		hub.Close()
-		log.Println("关闭", r.RemoteAddr)
-	}()
-
+		log.Println("虚拟麦克风已断开")
+	}
 	// 驱动事件驱动的音频提交协程：
 	// 监听 PcvudhcInEndpointRequestAvailableNotification 事件，有 URB 到达立即将 Queue1 全部填充到 Queue2，
 	// 交由驱动内置的 QPC 高精度定时器按 CompletionDelayUs 节拍完成，避免与外部 Ticker 抢时钟。
@@ -116,6 +75,8 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 
 		pcmBuf := make([]byte, 10*vusb.BytesPerIsochPacket)
 
+		var pending uint32
+		var pendingSize int
 		for {
 			select {
 			case <-done:
@@ -151,13 +112,16 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 				}
 				frame := pcmBuf[:needBytes]
 
-				// 仅在 QueryMedia 确实拿到 URB 后才从缓冲读取音频，避免丢帧
-				audioBuf.ReadPCM(frame)
-
+				// 同一请求在提交失败后可能仍留在 Queue1，重试时不能再次消费样本。
+				if pending != query.RequestID || pendingSize != needBytes {
+					audioBuf.ReadPCM(frame)
+					pending, pendingSize = query.RequestID, needBytes
+				}
 				delayUs := uint64(pktCount) * 1000
 				if err := device.SubmitIsochAudio(audioEndpoint, query, frame, delayUs); err != nil {
 					if vusbErr, ok := err.(*vusb.VUSBError); ok && vusbErr.ErrorCode == vusb.ERROR_NOT_FOUND {
 						urbMissed.Add(1)
+						pending = 0
 						continue
 					}
 					// 参数校验等错误可能使请求留在 Queue1，不能立即重复消费 PCM。
@@ -165,6 +129,7 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 					break
 				}
 
+				pending = 0
 				urbFilled.Add(1)
 				packets.Add(uint64(pktCount))
 				submittedBytes.Add(uint64(len(frame)))
@@ -214,18 +179,8 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 				default:
 				}
 
-				clientInfo := ""
-				if clientHasStats.Load() {
-					clientInfo = fmt.Sprintf(
-						" 端(帧=%d,丢=%d,空=%d)",
-						clientFrames.Swap(0),
-						clientDropped.Swap(0),
-						clientEmpty.Swap(0),
-					)
-				}
-
 				log.Printf(
-					"[状态] 播放=%v 缓冲=%.1fms(目标%.0fms) 采样率=%dHz 速率微调=%+dppm 近2秒(收=%dB/%.0fHz,URB=%d,包=%d,发=%dB,唤醒=%d,超时=%d)%s 累计(miss=%d,err=%d) 欠载=%d 溢出=%d",
+					"[状态] 播放=%v 缓冲=%.1fms(目标%.0fms) 采样率=%dHz 速率微调=%+dppm 近2秒(收=%dB/%.0fHz,URB=%d,包=%d,发=%dB,唤醒=%d,超时=%d) 累计(miss=%d,err=%d) 欠载=%d 溢出=%d",
 					st.Playing,
 					st.BufferedMs,
 					st.TargetMs,
@@ -234,7 +189,6 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 					rxDelta, rxHz,
 					urbFilled.Swap(0), packets.Swap(0), submittedBytes.Swap(0),
 					signals.Swap(0), timeouts.Swap(0),
-					clientInfo,
 					urbMissed.Load(),
 					urbErrors.Load(),
 					st.Underruns,
@@ -243,73 +197,7 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}()
-
-	// WebSocket 接收循环（支持 JSON 握手配置、客户端统计与二进制 PCM 音频帧）
-	var hasCarry bool
-	var carryByte byte
-	var alignedBuf []byte
-	var gotConfig bool
-	var warnedNoConfig bool
-
-	for {
-		msgType, p, err := conn.ReadMessage()
-		if err != nil {
-			log.Println("read failed:", err)
-			break
-		}
-
-		if msgType == websocket.TextMessage {
-			var msg clientMessage
-			if err := json.Unmarshal(p, &msg); err == nil {
-				switch msg.Type {
-				case "config":
-					if msg.SampleRate > 0 {
-						gotConfig = true
-						audioBuf.SetInputSampleRate(msg.SampleRate)
-						log.Printf("收到客户端配置: sampleRate=%dHz", msg.SampleRate)
-					}
-				case "stats":
-					clientHasStats.Store(true)
-					clientFrames.Add(msg.Frames)
-					clientDropped.Add(msg.Dropped)
-					clientEmpty.Add(msg.EmptyInputs)
-				}
-			}
-			continue
-		}
-
-		if msgType != websocket.BinaryMessage || len(p) == 0 {
-			continue
-		}
-
-		if !gotConfig && !warnedNoConfig {
-			warnedNoConfig = true
-			log.Printf("[警告] 未收到客户端采样率配置，默认按 %dHz 处理（请确认前端未加载旧缓存）", OutputSampleRate)
-		}
-
-		data := p
-		if hasCarry {
-			need := len(p) + 1
-			if cap(alignedBuf) < need {
-				alignedBuf = make([]byte, need)
-			}
-			alignedBuf = alignedBuf[:need]
-			alignedBuf[0] = carryByte
-			copy(alignedBuf[1:], p)
-			data = alignedBuf
-			hasCarry = false
-		}
-
-		if len(data)%2 != 0 {
-			carryByte = data[len(data)-1]
-			hasCarry = true
-			data = data[:len(data)-1]
-		}
-
-		if len(data) > 0 {
-			audioBuf.WritePCM(data)
-		}
-	}
+	return stop, nil
 }
 
 func initVoice() (*vusb.VirtualUSBHub, *vusb.VirtualUSBDevice, error) {
@@ -348,19 +236,4 @@ func initVoice() (*vusb.VirtualUSBHub, *vusb.VirtualUSBDevice, error) {
 	}
 
 	return hub, device, nil
-}
-
-func noCacheHandler(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
-		next.ServeHTTP(w, r)
-	})
-}
-
-func main() {
-	http.HandleFunc("/ws", handleWebSocket)
-	http.Handle("/", noCacheHandler(http.FileServer(http.Dir("."))))
-
-	fmt.Println("Server started on :8080")
-	log.Fatal(http.ListenAndServe(":8080", nil))
 }

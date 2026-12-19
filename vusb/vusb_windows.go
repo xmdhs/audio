@@ -4,7 +4,11 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"runtime"
+	"sync"
+	"sync/atomic"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -262,32 +266,43 @@ func writeToBuffer(buffer []byte, offset int, data interface{}) error {
 	return nil
 }
 
-func vusbIOCTLWithEvent(handle, event windows.Handle, code uint32, inBuf, outBuf []byte) (uint32, error) {
+const (
+	mediaTimeoutMs   = 250
+	controlTimeoutMs = 5000
+	cancelGraceMs    = 100
+)
+
+// A media caller holds ioMu and lends its event and buffers until completion.
+// Control calls own fresh buffers which the caller discards on error.
+func vusbIOCTLWithEvent(handle windows.Handle, device *VirtualUSBDevice, code uint32, inBuf, outBuf []byte) (uint32, error) {
 	if handle == windows.InvalidHandle {
 		return 0, NewVUSBError("Invalid handle", 0)
 	}
 
-	if event == 0 {
+	var event windows.Handle
+	timeout := uint32(controlTimeoutMs)
+	if device == nil {
 		var err error
 		event, err = windows.CreateEvent(nil, 1, 0, nil)
 		if err != nil {
 			return 0, NewVUSBError("Failed to create event for DeviceIoControl", errorCodeFromErr(err))
 		}
-		defer windows.CloseHandle(event)
 	} else {
+		timeout = mediaTimeoutMs
+		event = device.ioEvent
 		if err := windows.ResetEvent(event); err != nil {
 			return 0, NewVUSBError("Failed to reset event for DeviceIoControl", errorCodeFromErr(err))
 		}
 	}
 
-	overlapped := &windows.Overlapped{
-		HEvent: event,
-	}
-
+	overlapped := &windows.Overlapped{HEvent: event}
+	var pins runtime.Pinner
+	pins.Pin(overlapped)
 	var inPtr *byte
 	var inLen uint32
 	if len(inBuf) > 0 {
 		inPtr = &inBuf[0]
+		pins.Pin(inPtr)
 		inLen = uint32(len(inBuf))
 	}
 
@@ -295,6 +310,9 @@ func vusbIOCTLWithEvent(handle, event windows.Handle, code uint32, inBuf, outBuf
 	var outLen uint32
 	if len(outBuf) > 0 {
 		outPtr = &outBuf[0]
+		if outPtr != inPtr {
+			pins.Pin(outPtr)
+		}
 		outLen = uint32(len(outBuf))
 	}
 
@@ -310,27 +328,79 @@ func vusbIOCTLWithEvent(handle, event windows.Handle, code uint32, inBuf, outBuf
 		overlapped,
 	)
 
-	if err != nil && err != windows.ERROR_IO_PENDING {
-		return 0, NewVUSBError("DeviceIoControl failed", errorCodeFromErr(err))
+	if err == windows.ERROR_IO_PENDING {
+		var completed bool
+		bytesReturned, completed, err = waitPendingIOCTL(handle, overlapped, timeout)
+		if !completed {
+			// Cancellation is only a request. Retire the media slot rather than
+			// reuse its storage or queue more work on a stuck driver. The private
+			// event remains valid even if the hub handle is subsequently closed.
+			if device != nil {
+				device.ioEvent = 0
+			}
+			go reapIOCTL(overlapped, &pins)
+			return 0, err
+		}
+	} else if err != nil {
+		err = NewVUSBError("DeviceIoControl failed", errorCodeFromErr(err))
 	}
-
-	err = windows.GetOverlappedResult(handle, overlapped, &bytesReturned, true)
-	if err != nil {
-		return bytesReturned, NewVUSBError("GetOverlappedResult failed", errorCodeFromErr(err))
+	pins.Unpin()
+	if device == nil {
+		windows.CloseHandle(event)
 	}
+	return bytesReturned, err
+}
 
-	return bytesReturned, nil
+// Poll only retired operations so a wedged driver does not tie up an OS
+// thread. Check both the private event and HasOverlappedIoCompleted's status
+// predicate; the original hub handle may already be closed or recycled.
+func reapIOCTL(ov *windows.Overlapped, pins *runtime.Pinner) {
+	for {
+		status, _ := windows.WaitForSingleObject(ov.HEvent, 0)
+		if status == windows.WAIT_OBJECT_0 && atomic.LoadUintptr(&ov.Internal) != uintptr(windows.STATUS_PENDING) {
+			windows.CloseHandle(ov.HEvent)
+			pins.Unpin()
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+func waitPendingIOCTL(handle windows.Handle, ov *windows.Overlapped, timeout uint32) (uint32, bool, error) {
+	status, waitErr := windows.WaitForSingleObject(ov.HEvent, timeout)
+	var failure error
+	if status != windows.WAIT_OBJECT_0 {
+		failure = NewVUSBError("DeviceIoControl timed out", uint32(windows.ERROR_TIMEOUT))
+		if waitErr != nil {
+			failure = NewVUSBError("DeviceIoControl wait failed", errorCodeFromErr(waitErr))
+		}
+		// ERROR_NOT_FOUND can mean completion raced with CancelIoEx. In
+		// either case wait for completion before releasing the OVERLAPPED.
+		_ = windows.CancelIoEx(handle, ov)
+		if status, _ = windows.WaitForSingleObject(ov.HEvent, cancelGraceMs); status != windows.WAIT_OBJECT_0 {
+			return 0, false, failure
+		}
+	}
+	var n uint32
+	err := windows.GetOverlappedResult(handle, ov, &n, false)
+	if err == nil {
+		return n, true, nil
+	}
+	if failure != nil && err == windows.ERROR_OPERATION_ABORTED {
+		return 0, true, failure
+	}
+	return n, err != windows.ERROR_IO_INCOMPLETE, NewVUSBError("GetOverlappedResult failed", errorCodeFromErr(err))
 }
 
 // vusbIOCTL performs device IO control with input buffer only.
 func vusbIOCTL(handle windows.Handle, code uint32, buffer []byte) error {
-	_, err := vusbIOCTLWithEvent(handle, 0, code, buffer, nil)
+	_, err := vusbIOCTLWithEvent(handle, nil, code, buffer, nil)
 	return err
 }
 
 // vusbIOCTLInOut performs device IO control with shared input/output buffer.
 func vusbIOCTLInOut(handle windows.Handle, code uint32, buffer []byte) error {
-	_, err := vusbIOCTLWithEvent(handle, 0, code, buffer, buffer)
+	_, err := vusbIOCTLWithEvent(handle, nil, code, buffer, buffer)
 	return err
 }
 
@@ -541,6 +611,7 @@ type VirtualUSBDevice struct {
 	deviceID         uint32
 	controlWaitEvent windows.Handle
 	endpointEvents   map[uint8]windows.Handle
+	ioMu             sync.Mutex
 	ioEvent          windows.Handle
 	queryBuf         []byte
 	submitBuf        []byte
@@ -615,6 +686,8 @@ func (device *VirtualUSBDevice) DeviceID() uint32 {
 
 // Close releases all event handles owned by the VirtualUSBDevice.
 func (device *VirtualUSBDevice) Close() {
+	device.ioMu.Lock()
+	defer device.ioMu.Unlock()
 	if device.controlWaitEvent != 0 {
 		windows.CloseHandle(device.controlWaitEvent)
 		device.controlWaitEvent = 0
@@ -764,13 +837,18 @@ func (device *VirtualUSBDevice) WakeEndpoint(endpoint uint8) {
 // QueryMedia queries the next pending Isochronous IN URB from the driver's Queue1.
 // Returns (nil, false, nil) when no URB is currently pending or the endpoint is not yet active.
 func (device *VirtualUSBDevice) QueryMedia(endpoint uint8) (*MediaQueryResult, bool, error) {
+	device.ioMu.Lock()
+	defer device.ioMu.Unlock()
+	if device.ioEvent == 0 {
+		return nil, false, NewVUSBError("Media I/O closed", uint32(windows.ERROR_INVALID_HANDLE))
+	}
 	clear(device.queryBuf)
 	writeToBuffer(device.queryBuf, 0, uint32(len(device.queryBuf)))
 	writeToBuffer(device.queryBuf, 4, device.deviceID)
 	writeToBuffer(device.queryBuf, 8, endpoint)
 	writeToBuffer(device.queryBuf, 25, uint32(MaxIsochQueryPackets))
 
-	_, err := vusbIOCTLWithEvent(device.hubHandle, device.ioEvent, IOCTL_QUERY_MEDIA, device.queryBuf, device.queryBuf)
+	_, err := vusbIOCTLWithEvent(device.hubHandle, device, IOCTL_QUERY_MEDIA, device.queryBuf, device.queryBuf)
 	if err != nil {
 		if vusbErr, ok := err.(*VUSBError); ok {
 			if vusbErr.ErrorCode == ERROR_NO_MORE_ITEMS || vusbErr.ErrorCode == ERROR_NOT_READY {
@@ -814,6 +892,11 @@ func (device *VirtualUSBDevice) QueryMedia(endpoint uint8) (*MediaQueryResult, b
 // SubmitIsochAudio populates the queried URB with PCM audio and moves it to the driver's Queue2
 // for timed completion after completionDelayUs microseconds.
 func (device *VirtualUSBDevice) SubmitIsochAudio(endpoint uint8, query *MediaQueryResult, pcmData []byte, completionDelayUs uint64) error {
+	device.ioMu.Lock()
+	defer device.ioMu.Unlock()
+	if device.ioEvent == 0 {
+		return NewVUSBError("Media I/O closed", uint32(windows.ERROR_INVALID_HANDLE))
+	}
 	if query == nil || query.RequestID == 0 || query.PacketCount == 0 || query.PacketCount > MaxIsochQueryPackets {
 		return NewVUSBError("Invalid MediaQueryResult")
 	}
@@ -874,7 +957,7 @@ func (device *VirtualUSBDevice) SubmitIsochAudio(endpoint uint8, query *MediaQue
 		copy(audioBuffer[headerAndPacketsSize:], pcmData)
 	}
 
-	_, err := vusbIOCTLWithEvent(device.hubHandle, device.ioEvent, IOCTL_SUBMIT_AUDIO, audioBuffer, nil)
+	_, err := vusbIOCTLWithEvent(device.hubHandle, device, IOCTL_SUBMIT_AUDIO, audioBuffer, nil)
 	return err
 }
 

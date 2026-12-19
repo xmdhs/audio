@@ -183,7 +183,13 @@ func TestAudioBufferConcurrentRace(t *testing.T) {
 	in := makeSinePCM(48000, 1000, 960, 15000)
 	var wg sync.WaitGroup
 
-	wg.Add(2)
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 1000; i++ {
+			ab.SetLatency(60+i%60, 50)
+		}
+	}()
 	go func() {
 		defer wg.Done()
 		for i := 0; i < 1000; i++ {
@@ -199,4 +205,89 @@ func TestAudioBufferConcurrentRace(t *testing.T) {
 		}
 	}()
 	wg.Wait()
+}
+
+func TestLatencyUpdateAndRateChange(t *testing.T) {
+	ab := NewAudioBuffer(48000)
+	ab.SetLatency(120, 100)
+	ab.WritePCM(makeConstPCM(80*48, 12000))
+	if ab.Stats().Playing {
+		t.Fatal("ignored initial prefill")
+	}
+	ab.SetLatency(90, 70)
+	if !ab.ReadPCM(make([]byte, 960)) {
+		t.Fatal("lowering prefill did not start playback")
+	}
+	before := ab.Stats()
+	ab.SetLatency(140, 110)
+	if st := ab.Stats(); !st.Playing || st.BufferedMs != before.BufferedMs || st.TargetMs != 140 {
+		t.Fatalf("disrupted playback: %+v", st)
+	}
+	ab.SetInputSampleRate(44100)
+	if st := ab.Stats(); st.Playing || st.BufferedMs != 0 || st.TargetMs != 140 || ab.prefillSamples != 4851 || st.SkewPPM != 0 {
+		t.Fatalf("wrong state after rate change: %+v", st)
+	}
+	out := make([]byte, FadeSamples*2)
+	ab.ReadPCM(out)
+	if first := binary.LittleEndian.Uint16(out); first < 11900 || binary.LittleEndian.Uint16(out[len(out)-2:]) != 0 {
+		t.Fatal("rate change did not fade to silence")
+	}
+}
+
+func TestEMAAndSlewScaleWithURBTime(t *testing.T) {
+	for _, ms := range []int{1, 2, 5, 10, 20} {
+		ab := NewAudioBuffer(48000)
+		ab.WritePCM(makeConstPCM(80*48, 0))
+		ab.WritePCM(makeConstPCM(30*48, 0))
+		frame := make([]byte, ms*96)
+		for elapsed := 0; elapsed < 100; elapsed += ms {
+			ab.ReadPCM(frame)
+			ab.WritePCM(frame)
+		}
+		if want := 110 - 30*math.Pow(0.97, 10); math.Abs(ab.emaFillMs-want) > 1e-8 {
+			t.Fatalf("%d ms URB: EMA %f want %f", ms, ab.emaFillMs, want)
+		}
+		ab.SetLatency(180, 100)
+		ab.ReadPCM(frame)
+		if got := ab.Stats().SkewPPM; got != -10*ms {
+			t.Fatalf("%d ms URB: rate step %d ppm", ms, got)
+		}
+	}
+}
+
+func TestSustainedBacklogRecovery(t *testing.T) {
+	for _, ms := range []int{1, 10, 20} {
+		ab := NewAudioBuffer(48000)
+		ab.WritePCM(makeConstPCM(240*48, 12000))
+		in, out := makeConstPCM(ms*48, -12000), make([]byte, ms*96)
+		for elapsed := 0; elapsed < 200; elapsed += ms {
+			if ab.Stats().BufferedMs < 230 {
+				t.Fatal("trimmed a transient backlog")
+			}
+			if !ab.ReadPCM(out) {
+				t.Fatal("unexpected underrun")
+			}
+			ab.WritePCM(in)
+		}
+		if st := ab.Stats(); st.BufferedMs < 85 || st.BufferedMs > 95 || st.Overflows != 0 {
+			t.Fatalf("%d ms URB: backlog not recovered: %+v", ms, st)
+		}
+		if first := int16(binary.LittleEndian.Uint16(out)); first < 11800 {
+			t.Fatalf("trim caused discontinuity: %d", first)
+		}
+	}
+}
+
+func TestOverflowKeepsNewestAudio(t *testing.T) {
+	ab := NewAudioBuffer(48000)
+	ab.SetLatency(60, 50)
+	ab.WritePCM(append(makeConstPCM(ab.cap, 1000), makeConstPCM(80*48, -2000)...))
+	if st := ab.Stats(); st.BufferedMs != 80 || st.Overflows != 1 {
+		t.Fatalf("unexpected overflow state: %+v", st)
+	}
+	out := make([]byte, 960)
+	ab.ReadPCM(out)
+	if got := int16(binary.LittleEndian.Uint16(out[958:])); got != -2000 {
+		t.Fatalf("kept stale sample: %d", got)
+	}
 }

@@ -1,0 +1,55 @@
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="match_parent"
+    android:clipToPadding="false" android:fillViewport="true">
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:orientation="vertical" android:padding="20dp">
+        <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:text="@string/app_name" android:textAppearance="?attr/textAppearanceHeadlineSmall" />
+        <TextView android:id="@+id/status" style="@style/Section" android:text="未连接" />
+        <ProgressBar android:id="@+id/meter" style="?android:attr/progressBarStyleHorizontal"
+            android:layout_width="match_parent" android:layout_height="12dp"
+            android:contentDescription="输入电平" />
+        <TextView android:id="@+id/stats" android:layout_width="match_parent"
+            android:layout_height="wrap_content" android:layout_marginTop="6dp" />
+        <LinearLayout android:id="@+id/controls" android:layout_width="match_parent"
+            android:layout_height="wrap_content" android:orientation="horizontal" android:visibility="gone">
+            <Button android:id="@+id/mute" style="@style/Choice" android:text="静音" />
+            <Button android:id="@+id/stop" style="@style/Choice" android:layout_marginStart="12dp" android:text="停止" />
+        </LinearLayout>
+        <LinearLayout android:id="@+id/setup" android:layout_width="match_parent"
+            android:layout_height="wrap_content" android:orientation="vertical">
+            <TextView style="@style/Section" android:text="选择接收端" />
+            <TextView android:id="@+id/discovery" android:layout_width="match_parent"
+                android:layout_height="wrap_content" android:text="正在搜索局域网…" />
+            <LinearLayout android:id="@+id/devices" android:orientation="vertical"
+                android:layout_width="match_parent" android:layout_height="wrap_content" />
+            <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:orientation="horizontal">
+                <EditText android:id="@+id/ip" android:layout_width="0dp" android:layout_weight="2"
+                    android:layout_height="wrap_content" android:hint="接收端 IPv4" android:inputType="numberDecimal"
+                    android:digits="0123456789." android:maxLength="15" android:singleLine="true" />
+                <EditText android:id="@+id/port" style="@style/Choice" android:layout_marginStart="8dp"
+                    android:hint="端口" android:text="8443" android:inputType="number" android:maxLength="5" />
+            </LinearLayout>
+            <TextView style="@style/Section" android:text="传输模式" />
+            <RadioGroup android:id="@+id/modes" android:layout_width="match_parent"
+                android:layout_height="wrap_content" android:orientation="horizontal"
+                android:checkedButton="@+id/balanced">
+                <RadioButton android:id="@+id/low" style="@style/Choice" android:text="低延迟" />
+                <RadioButton android:id="@id/balanced" style="@style/Choice" android:text="均衡" />
+                <RadioButton android:id="@+id/stable" style="@style/Choice" android:text="稳定" />
+            </RadioGroup>
+            <TextView style="@style/Section" android:text="音频处理" />
+            <CheckBox android:id="@+id/agc" android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:text="自动增益" android:checked="true" />
+            <CheckBox android:id="@+id/ns" android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:text="噪声抑制" />
+            <CheckBox android:id="@+id/aec" android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:text="回声消除" />
+            <Button android:id="@+id/connect" android:layout_width="match_parent"
+                android:layout_height="wrap_content" android:text="连接并开启麦克风" />
+            <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:text="连接后自动保存地址，长按可移除。音频明文传输，仅限可信局域网。" />
+        </LinearLayout>
+    </LinearLayout>
+</ScrollView>

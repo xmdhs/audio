@@ -21,9 +21,13 @@ const (
 	audioEndpoint uint8 = 0x81
 )
 
-type clientConfigMessage struct {
-	Type       string `json:"type"`
-	SampleRate int    `json:"sampleRate"`
+type clientMessage struct {
+	Type          string `json:"type"`
+	SampleRate    int    `json:"sampleRate"`
+	Frames        uint64 `json:"frames"`
+	Dropped       uint64 `json:"dropped"`
+	EmptyInputs   uint64 `json:"emptyInputs"`
+	BufferedBytes uint64 `json:"bufferedBytes"`
 }
 
 var upgrader = websocket.Upgrader{
@@ -66,6 +70,8 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	var urbMissed atomic.Uint64
 	var urbErrors atomic.Uint64
 	var packets, submittedBytes, signals, timeouts atomic.Uint64
+	var clientFrames, clientDropped, clientEmpty atomic.Uint64
+	var clientHasStats atomic.Bool
 	// 在诊断协程记录错误，避免实时线程阻塞在控制台输出上。
 	driverErrors := make(chan error, 1)
 	reportError := func(op string, err error) {
@@ -164,8 +170,8 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 				submittedBytes.Add(uint64(len(frame)))
 			}
 
-			// 超时兜底；自动重置事件可能合并多个 URB 的通知。
-			signaled, err := device.WaitEndpointRequest(audioEndpoint, 15)
+			// 超时兜底（30ms 避开 Windows 15.625ms 默认内核节拍）；自动重置事件可能合并多个 URB 的通知。
+			signaled, err := device.WaitEndpointRequest(audioEndpoint, 30)
 			if err != nil {
 				reportError("WaitEndpointRequest", err)
 			} else if signaled {
@@ -183,26 +189,52 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		ticker := time.NewTicker(2 * time.Second)
 		defer ticker.Stop()
 
+		var lastRxBytes uint64
+		lastTick := time.Now()
+
 		for {
 			select {
 			case <-done:
 				return
-			case <-ticker.C:
+			case now := <-ticker.C:
+				elapsed := now.Sub(lastTick).Seconds()
+				lastTick = now
+
 				st := audioBuf.Stats()
+				rxDelta := st.RxBytes - lastRxBytes
+				lastRxBytes = st.RxBytes
+				var rxHz float64
+				if elapsed > 0 {
+					rxHz = float64(rxDelta) / (2.0 * elapsed)
+				}
+
 				select {
 				case err := <-driverErrors:
 					log.Printf("[驱动错误] %v", err)
 				default:
 				}
+
+				clientInfo := ""
+				if clientHasStats.Load() {
+					clientInfo = fmt.Sprintf(
+						" 端(帧=%d,丢=%d,空=%d)",
+						clientFrames.Swap(0),
+						clientDropped.Swap(0),
+						clientEmpty.Swap(0),
+					)
+				}
+
 				log.Printf(
-					"[状态] 播放=%v 缓冲=%.1fms(目标%.0fms) 采样率=%dHz 速率微调=%+dppm 近2秒(URB=%d,包=%d,PCM=%dB,唤醒=%d,超时=%d) 累计(miss=%d,err=%d) 欠载=%d 溢出=%d",
+					"[状态] 播放=%v 缓冲=%.1fms(目标%.0fms) 采样率=%dHz 速率微调=%+dppm 近2秒(收=%dB/%.0fHz,URB=%d,包=%d,发=%dB,唤醒=%d,超时=%d)%s 累计(miss=%d,err=%d) 欠载=%d 溢出=%d",
 					st.Playing,
 					st.BufferedMs,
 					st.TargetMs,
 					st.InputSampleRate,
 					st.SkewPPM,
+					rxDelta, rxHz,
 					urbFilled.Swap(0), packets.Swap(0), submittedBytes.Swap(0),
 					signals.Swap(0), timeouts.Swap(0),
+					clientInfo,
 					urbMissed.Load(),
 					urbErrors.Load(),
 					st.Underruns,
@@ -212,10 +244,12 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	// WebSocket 接收循环（支持 JSON 握手配置与二进制 PCM 音频帧）
+	// WebSocket 接收循环（支持 JSON 握手配置、客户端统计与二进制 PCM 音频帧）
 	var hasCarry bool
 	var carryByte byte
 	var alignedBuf []byte
+	var gotConfig bool
+	var warnedNoConfig bool
 
 	for {
 		msgType, p, err := conn.ReadMessage()
@@ -225,16 +259,32 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if msgType == websocket.TextMessage {
-			var cfg clientConfigMessage
-			if err := json.Unmarshal(p, &cfg); err == nil && cfg.Type == "config" && cfg.SampleRate > 0 {
-				audioBuf.SetInputSampleRate(cfg.SampleRate)
-				log.Printf("收到客户端配置: sampleRate=%dHz", cfg.SampleRate)
+			var msg clientMessage
+			if err := json.Unmarshal(p, &msg); err == nil {
+				switch msg.Type {
+				case "config":
+					if msg.SampleRate > 0 {
+						gotConfig = true
+						audioBuf.SetInputSampleRate(msg.SampleRate)
+						log.Printf("收到客户端配置: sampleRate=%dHz", msg.SampleRate)
+					}
+				case "stats":
+					clientHasStats.Store(true)
+					clientFrames.Add(msg.Frames)
+					clientDropped.Add(msg.Dropped)
+					clientEmpty.Add(msg.EmptyInputs)
+				}
 			}
 			continue
 		}
 
 		if msgType != websocket.BinaryMessage || len(p) == 0 {
 			continue
+		}
+
+		if !gotConfig && !warnedNoConfig {
+			warnedNoConfig = true
+			log.Printf("[警告] 未收到客户端采样率配置，默认按 %dHz 处理（请确认前端未加载旧缓存）", OutputSampleRate)
 		}
 
 		data := p
@@ -300,9 +350,16 @@ func initVoice() (*vusb.VirtualUSBHub, *vusb.VirtualUSBDevice, error) {
 	return hub, device, nil
 }
 
+func noCacheHandler(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
+		next.ServeHTTP(w, r)
+	})
+}
+
 func main() {
 	http.HandleFunc("/ws", handleWebSocket)
-	http.Handle("/", http.FileServer(http.Dir(".")))
+	http.Handle("/", noCacheHandler(http.FileServer(http.Dir("."))))
 
 	fmt.Println("Server started on :8080")
 	log.Fatal(http.ListenAndServe(":8080", nil))

@@ -50,6 +50,7 @@
         <label><input type="checkbox" id="aecToggle"> Echo Cancellation</label>
         <label><input type="checkbox" id="agcToggle" checked> Auto Gain Control</label>
         <label><input type="checkbox" id="nsToggle"> Noise Suppression</label>
+        <label><input type="checkbox" id="blackScreenToggle"> Black Screen</label>
     </div>
     <button id="startBtn">Start Recording</button>
     <button id="stopBtn" disabled>Stop Recording</button>
@@ -65,9 +66,13 @@
         let mediaStream = null;
         let silentGain = null;
         let configSent = false;
+        let statsTimer = null;
+        let sentFrames = 0;
+        let droppedFrames = 0;
+        let emptyInputs = 0;
 
-        // 限制 WebSocket 发送队列积压上限（约 200ms @ 48kHz 16-bit mono），防止弱网恢复后突发洪泛
-        const MAX_WS_BUFFERED_BYTES = 1920 * 10;
+        // 限制 WebSocket 发送队列积压上限（约 350ms），避免轻微 Wi-Fi 抖动误丢帧，同时防止恢复后突发洪泛
+        const MAX_WS_BUFFERED_MS = 350;
 
         const serverAddrInput = document.getElementById('serverAddr');
         const savedAddr = localStorage.getItem('serverAddr');
@@ -94,12 +99,22 @@
                 this.frameSamples = Math.max(128, Math.round(sampleRate * 0.02));
                 this.buffer = new Int16Array(this.frameSamples);
                 this.bufferIndex = 0;
+                this.emptyCount = 0;
             }
 
             process(inputs) {
                 const input = inputs && inputs[0];
                 if (!input || !input[0]) {
+                    this.emptyCount++;
+                    if (this.emptyCount >= 10) {
+                        this.port.postMessage({ type: 'empty', count: this.emptyCount });
+                        this.emptyCount = 0;
+                    }
                     return true;
+                }
+                if (this.emptyCount > 0) {
+                    this.port.postMessage({ type: 'empty', count: this.emptyCount });
+                    this.emptyCount = 0;
                 }
                 const inputData = input[0];
                 for (let i = 0; i < inputData.length; i++) {
@@ -145,27 +160,31 @@
             const aec = document.getElementById('aecToggle').checked;
             const agc = document.getElementById('agcToggle').checked;
             const ns = document.getElementById('nsToggle').checked;
+            const useBlackScreen = document.getElementById('blackScreenToggle').checked;
             configSent = false;
+            sentFrames = 0;
+            droppedFrames = 0;
+            emptyInputs = 0;
 
             try {
+                // 不强制锁定 48kHz 与 interactive 低延迟，让设备以原生硬件采样率稳定采集，由服务端 AudioBuffer 统一重采样到 48kHz
                 mediaStream = await navigator.mediaDevices.getUserMedia({
                     audio: {
                         echoCancellation: aec,
                         noiseSuppression: ns,
                         autoGainControl: agc,
-                        channelCount: 1,
-                        sampleRate: 48000,
-                        sampleSize: 16
+                        channelCount: 1
                     }
                 });
 
                 audioContext = new (window.AudioContext || window.webkitAudioContext)({
-                    sampleRate: 48000,
-                    latencyHint: 'interactive'
+                    latencyHint: 'balanced'
                 });
                 if (audioContext.state === 'suspended') {
                     await audioContext.resume();
                 }
+
+                const maxWsBufferedBytes = Math.max(1920 * 10, Math.round(audioContext.sampleRate * 2 * MAX_WS_BUFFERED_MS / 1000));
 
                 const blob = new Blob([workletCode], { type: 'application/javascript' });
                 workletURL = URL.createObjectURL(blob);
@@ -204,6 +223,12 @@
                 };
 
                 recorderNode.port.onmessage = (event) => {
+                    if (event.data && !(event.data instanceof ArrayBuffer)) {
+                        if (event.data.type === 'empty' && event.data.count > 0) {
+                            emptyInputs += event.data.count;
+                        }
+                        return;
+                    }
                     if (!ws || ws.readyState !== WebSocket.OPEN) {
                         return;
                     }
@@ -211,11 +236,37 @@
                         sendAudioConfig();
                     }
                     // 背压保护：发送队列积压过多时丢弃当前帧，避免恢复后积压冲垮服务端缓冲
-                    if (ws.bufferedAmount > MAX_WS_BUFFERED_BYTES) {
+                    if (ws.bufferedAmount > maxWsBufferedBytes) {
+                        droppedFrames++;
                         return;
                     }
                     ws.send(event.data);
+                    sentFrames++;
                 };
+
+                statsTimer = setInterval(() => {
+                    const frames = sentFrames;
+                    const dropped = droppedFrames;
+                    const empty = emptyInputs;
+                    sentFrames = 0;
+                    droppedFrames = 0;
+                    emptyInputs = 0;
+
+                    if (audioContext) {
+                        const fps = (frames / 2).toFixed(1);
+                        document.getElementById('status').textContent =
+                            `Recording... (${audioContext.sampleRate} Hz | ${fps} fps | drop=${dropped} | empty=${empty})`;
+                    }
+                    if (ws && ws.readyState === WebSocket.OPEN) {
+                        ws.send(JSON.stringify({
+                            type: 'stats',
+                            frames,
+                            dropped,
+                            emptyInputs: empty,
+                            bufferedBytes: ws.bufferedAmount
+                        }));
+                    }
+                }, 2000);
 
                 microphone.connect(recorderNode);
 
@@ -224,7 +275,9 @@
                 document.getElementById('status').textContent = `Connecting... (${audioContext.sampleRate} Hz)`;
 
                 requestWakeLock();
-                enableBlackScreenFull();
+                if (useBlackScreen) {
+                    enableBlackScreenFull();
+                }
             } catch (err) {
                 console.error('Error accessing microphone or setting up audio:', err);
                 document.getElementById('status').textContent = 'Microphone access denied';
@@ -234,6 +287,10 @@
 
         function stopRecording() {
             configSent = false;
+            if (statsTimer) {
+                clearInterval(statsTimer);
+                statsTimer = null;
+            }
             if (recorderNode) {
                 recorderNode.port.onmessage = null;
                 try { recorderNode.disconnect(); } catch (e) { }

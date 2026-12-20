@@ -16,7 +16,7 @@ import (
 const audioEndpoint uint8 = 0x81
 
 func main() {
-	if err := serve(openMicrophone); err != nil {
+	if err := runGUI(); err != nil {
 		log.Fatal(err)
 	}
 }

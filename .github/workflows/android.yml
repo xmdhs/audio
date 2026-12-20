@@ -1,13 +1,27 @@
-name: Android release APK
+name: Build and Release
 
 on:
   push:
     paths:
       - 'android/**'
+      - '*.go'
+      - 'go.mod'
+      - 'go.sum'
+      - 'index.html'
+      - 'nac.manifest'
+      - 'nac_windows_amd64.syso'
+      - 'vusb/**'
       - '.github/workflows/android.yml'
   pull_request:
     paths:
       - 'android/**'
+      - '*.go'
+      - 'go.mod'
+      - 'go.sum'
+      - 'index.html'
+      - 'nac.manifest'
+      - 'nac_windows_amd64.syso'
+      - 'vusb/**'
       - '.github/workflows/android.yml'
   workflow_dispatch:
     inputs:
@@ -35,11 +49,23 @@ jobs:
       - name: Build release APK
         working-directory: android
         run: ./gradlew :app:assembleRelease
-      - name: Upload APK to GitHub Release
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Build Windows exe (stripped)
+        env:
+          GOOS: windows
+          GOARCH: amd64
+        run: go build -trimpath -ldflags="-s -w -H=windowsgui" -o lanmic-windows-amd64.exe .
+      - name: Compress Windows exe with UPX
+        run: upx --best lanmic-windows-amd64.exe
+      - name: Upload assets to GitHub Release
         if: github.event_name == 'workflow_dispatch'
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ inputs.tag }}
-          files: android/app/build/outputs/apk/release/app-release.apk
+          files: |
+            android/app/build/outputs/apk/release/app-release.apk
+            lanmic-windows-amd64.exe
           fail_on_unmatched_files: true
           generate_release_notes: true

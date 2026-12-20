@@ -11,9 +11,6 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
-	"os"
-	"os/signal"
-
 	"sync"
 	"time"
 
@@ -24,7 +21,11 @@ import (
 //go:embed index.html
 var page []byte
 
-const port = 8443
+type serverHooks struct {
+	OnReady  func(lanAddrs []string, browserURL string)
+	OnClient func(client string)
+	OnLog    func(line string)
+}
 
 type openSink func(*AudioBuffer) (func(), error)
 type receiver struct {
@@ -32,45 +33,72 @@ type receiver struct {
 	ctx     context.Context
 	udp     *net.UDPConn
 	open    openSink
+	hooks   *serverHooks
 }
 
-func serve(open openSink) error {
-	udp, err := net.ListenUDP("udp4", &net.UDPAddr{Port: port})
-	if err != nil {
+func (s *receiver) logf(format string, args ...any) {
+	msg := fmt.Sprintf(format, args...)
+	log.Print(msg)
+	if s.hooks != nil && s.hooks.OnLog != nil {
+		s.hooks.OnLog(msg)
+	}
+}
+
+func (s *receiver) setClient(client string) {
+	if s.hooks != nil && s.hooks.OnClient != nil {
+		s.hooks.OnClient(client)
+	}
+}
+
+func serve(ctx context.Context, cfg serverConfig, open openSink, hooks *serverHooks) error {
+	if err := cfg.validate(); err != nil {
 		return err
+	}
+	udp, err := net.ListenUDP("udp4", &net.UDPAddr{Port: cfg.Port})
+	if err != nil {
+		return fmt.Errorf("监听 UDP :%d 失败: %w", cfg.Port, err)
 	}
 	defer udp.Close()
-	tcp, err := net.Listen("tcp4", fmt.Sprintf(":%d", port))
+	tcp, err := net.Listen("tcp4", fmt.Sprintf(":%d", cfg.Port))
 	if err != nil {
-		return err
+		return fmt.Errorf("监听 TCP :%d 失败: %w", cfg.Port, err)
 	}
 	defer tcp.Close()
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
-	defer cancel()
-	s := &receiver{ctx: ctx, udp: udp, open: open}
-	log.Print("本机 http://127.0.0.1:8080/  明文直连，仅限可信局域网")
+	browserAddr := fmt.Sprintf("127.0.0.1:%d", cfg.BrowserPort)
+	localLn, err := net.Listen("tcp4", browserAddr)
+	if err != nil {
+		return fmt.Errorf("监听本地浏览器 %s 失败: %w", browserAddr, err)
+	}
+	defer localLn.Close()
+
+	s := &receiver{ctx: ctx, udp: udp, open: open, hooks: hooks}
+	browserURL := fmt.Sprintf("http://%s/", browserAddr)
+	s.logf("本机 %s  明文直连，仅限可信局域网", browserURL)
+	var lanAddrs []string
 	if addrs, err := net.InterfaceAddrs(); err == nil {
 		for _, a := range addrs {
 			if ip, ok := a.(*net.IPNet); ok && ip.IP.To4() != nil && !ip.IP.IsLoopback() {
-				log.Printf("局域网地址 %s:%d（TCP + UDP）", ip.IP, port)
+				addr := fmt.Sprintf("%s:%d", ip.IP, cfg.Port)
+				lanAddrs = append(lanAddrs, addr)
+				s.logf("局域网地址 %s（TCP + UDP）", addr)
 			}
 		}
 	}
-	name, _ := os.Hostname()
-	if name == "" {
-		name = "LanMic"
-	}
-	mdns, err := zeroconf.Register(name, "_lanmic._tcp", "local.", port, []string{"version=2", "codec=pcm16", "rate=48000"}, nil)
+	mdns, err := zeroconf.Register(cfg.DeviceName, "_lanmic._tcp", "local.", cfg.Port, []string{"version=2", "codec=pcm16", "rate=48000"}, nil)
 	if err != nil {
-		log.Printf("局域网发现不可用，请手动输入地址：%v", err)
+		s.logf("局域网发现不可用，请手动输入地址：%v", err)
 	} else {
 		defer mdns.Shutdown()
 	}
-	local := &http.Server{Addr: "127.0.0.1:8080", Handler: s.routes(false), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 30 * time.Second}
+	if hooks != nil && hooks.OnReady != nil {
+		hooks.OnReady(lanAddrs, browserURL)
+	}
+
+	local := &http.Server{Handler: s.routes(false), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 30 * time.Second}
 	defer local.Close()
 	go func() {
-		if err := local.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Printf("本地浏览器入口不可用: %v", err)
+		if err := local.Serve(localLn); err != nil && err != http.ErrServerClosed {
+			s.logf("本地浏览器入口不可用: %v", err)
 		}
 	}()
 	lan := &http.Server{Handler: s.routes(true), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 30 * time.Second}
@@ -79,6 +107,9 @@ func serve(open openSink) error {
 	go func() { result <- lan.Serve(tcp) }()
 	select {
 	case <-ctx.Done():
+		local.Close()
+		lan.Close()
+		udp.Close()
 		// HTTP Server.Close 不关闭已升级的连接，等活动会话完成拔出。
 		s.session.Lock()
 		s.session.Unlock()
@@ -150,13 +181,19 @@ func (s *receiver) connect(w http.ResponseWriter, r *http.Request) {
 	audio := NewAudioBuffer(hello.SampleRate)
 	stop, err := s.open(audio)
 	if err != nil {
-		log.Printf("初始化失败：%v", err)
+		s.logf("初始化失败：%v", err)
 		fail("虚拟麦克风初始化失败，请检查 ParsecVUD")
 		return
 	}
 	defer stop()
-	log.Printf("客户端已连接 %s", r.RemoteAddr)
-	defer log.Printf("客户端已断开 %s", r.RemoteAddr)
+	clientLabel := "浏览器 " + r.RemoteAddr
+	if app {
+		clientLabel = "Android " + r.RemoteAddr
+	}
+	s.setClient(clientLabel)
+	defer s.setClient("")
+	s.logf("客户端已连接 %s", r.RemoteAddr)
+	defer s.logf("客户端已断开 %s", r.RemoteAddr)
 	c.SetReadDeadline(time.Now().Add(15 * time.Second))
 	if app {
 		c.SetPongHandler(func(string) error { return c.SetReadDeadline(time.Now().Add(15 * time.Second)) })

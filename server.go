@@ -21,10 +21,29 @@ import (
 //go:embed index.html
 var page []byte
 
+type audioStats struct {
+	State           string
+	BufferedMs      float64
+	TargetMs        float64
+	InputSampleRate int
+	RxHz            float64
+	SkewPPM         int
+	Underruns       uint64
+	Overflows       uint64
+	URBMissed       uint64
+	URBErrors       uint64
+}
+
+type linkStats struct {
+	Kind    string
+	Summary string
+	HasWarn bool
+}
+
 type serverHooks struct {
-	OnReady  func(lanAddrs []string, browserURL string)
-	OnClient func(client string)
-	OnLog    func(line string)
+	OnReady     func(lanAddrs []string)
+	OnClient    func(client string)
+	OnLinkStats func(stats linkStats)
 }
 
 type openSink func(*AudioBuffer) (func(), error)
@@ -36,17 +55,15 @@ type receiver struct {
 	hooks   *serverHooks
 }
 
-func (s *receiver) logf(format string, args ...any) {
-	msg := fmt.Sprintf(format, args...)
-	log.Print(msg)
-	if s.hooks != nil && s.hooks.OnLog != nil {
-		s.hooks.OnLog(msg)
-	}
-}
-
 func (s *receiver) setClient(client string) {
 	if s.hooks != nil && s.hooks.OnClient != nil {
 		s.hooks.OnClient(client)
+	}
+}
+
+func (s *receiver) setLinkStats(st linkStats) {
+	if s.hooks != nil && s.hooks.OnLinkStats != nil {
+		s.hooks.OnLinkStats(st)
 	}
 }
 
@@ -64,50 +81,36 @@ func serve(ctx context.Context, cfg serverConfig, open openSink, hooks *serverHo
 		return fmt.Errorf("监听 TCP :%d 失败: %w", cfg.Port, err)
 	}
 	defer tcp.Close()
-	browserAddr := fmt.Sprintf("127.0.0.1:%d", cfg.BrowserPort)
-	localLn, err := net.Listen("tcp4", browserAddr)
-	if err != nil {
-		return fmt.Errorf("监听本地浏览器 %s 失败: %w", browserAddr, err)
-	}
-	defer localLn.Close()
 
 	s := &receiver{ctx: ctx, udp: udp, open: open, hooks: hooks}
-	browserURL := fmt.Sprintf("http://%s/", browserAddr)
-	s.logf("本机 %s  明文直连，仅限可信局域网", browserURL)
+	log.Printf("服务已启动，监听端口 %d（TCP + UDP），明文直连，仅限可信局域网", cfg.Port)
 	var lanAddrs []string
 	if addrs, err := net.InterfaceAddrs(); err == nil {
 		for _, a := range addrs {
 			if ip, ok := a.(*net.IPNet); ok && ip.IP.To4() != nil && !ip.IP.IsLoopback() {
 				addr := fmt.Sprintf("%s:%d", ip.IP, cfg.Port)
 				lanAddrs = append(lanAddrs, addr)
-				s.logf("局域网地址 %s（TCP + UDP）", addr)
+				log.Printf("局域网地址 %s（TCP + UDP）", addr)
 			}
 		}
 	}
 	mdns, err := zeroconf.Register(cfg.DeviceName, "_lanmic._tcp", "local.", cfg.Port, []string{"version=2", "codec=pcm16", "rate=48000"}, nil)
 	if err != nil {
-		s.logf("局域网发现不可用，请手动输入地址：%v", err)
+		log.Printf("局域网发现不可用，请手动输入地址：%v", err)
 	} else {
+		log.Printf("mDNS 发现已启用: %s (_lanmic._tcp:%d)", cfg.DeviceName, cfg.Port)
 		defer mdns.Shutdown()
 	}
 	if hooks != nil && hooks.OnReady != nil {
-		hooks.OnReady(lanAddrs, browserURL)
+		hooks.OnReady(lanAddrs)
 	}
 
-	local := &http.Server{Handler: s.routes(false), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 30 * time.Second}
-	defer local.Close()
-	go func() {
-		if err := local.Serve(localLn); err != nil && err != http.ErrServerClosed {
-			s.logf("本地浏览器入口不可用: %v", err)
-		}
-	}()
-	lan := &http.Server{Handler: s.routes(true), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 30 * time.Second}
+	lan := &http.Server{Handler: s.routes(), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 30 * time.Second}
 	defer lan.Close()
 	result := make(chan error, 1)
 	go func() { result <- lan.Serve(tcp) }()
 	select {
 	case <-ctx.Done():
-		local.Close()
 		lan.Close()
 		udp.Close()
 		// HTTP Server.Close 不关闭已升级的连接，等活动会话完成拔出。
@@ -119,7 +122,7 @@ func serve(ctx context.Context, cfg serverConfig, open openSink, hooks *serverHo
 	}
 }
 
-func (s *receiver) routes(lan bool) http.Handler {
+func (s *receiver) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -128,10 +131,19 @@ func (s *receiver) routes(lan bool) http.Handler {
 		w.Write(page)
 	})
 	mux.HandleFunc("GET /ws", s.connect)
-	if lan {
-		mux.HandleFunc("GET /control", s.connect)
-	}
+	mux.HandleFunc("GET /control", s.connect)
 	return mux
+}
+
+func formatModeLabel(mode string) string {
+	switch mode {
+	case "low":
+		return "低延迟"
+	case "stable":
+		return "稳定"
+	default:
+		return "均衡"
+	}
 }
 
 func (s *receiver) connect(w http.ResponseWriter, r *http.Request) {
@@ -143,6 +155,7 @@ func (s *receiver) connect(w http.ResponseWriter, r *http.Request) {
 	}
 	c, err := up.Upgrade(w, r, nil)
 	if err != nil {
+		log.Printf("WebSocket 升级失败 %s (%s): %v", r.RemoteAddr, r.URL.Path, err)
 		return
 	}
 	defer c.Close()
@@ -158,18 +171,26 @@ func (s *receiver) connect(w http.ResponseWriter, r *http.Request) {
 		SampleRate int
 	}
 	kind, b, err := c.ReadMessage()
-	if err != nil || kind != websocket.TextMessage || json.Unmarshal(b, &hello) != nil {
+	if err != nil {
+		log.Printf("客户端握手读取失败 %s: %v", r.RemoteAddr, err)
+		return
+	}
+	if kind != websocket.TextMessage || json.Unmarshal(b, &hello) != nil {
+		log.Printf("客户端握手格式无效 %s", r.RemoteAddr)
 		return
 	}
 	if app {
 		if hello.Type != "start" {
+			log.Printf("Android 握手消息无效 %s: type=%q", r.RemoteAddr, hello.Type)
 			return
 		}
 		hello.SampleRate = OutputSampleRate
 	} else if hello.Type != "config" || hello.SampleRate < 8000 || hello.SampleRate > 192000 {
+		log.Printf("浏览器握手参数无效 %s: type=%q sampleRate=%d", r.RemoteAddr, hello.Type, hello.SampleRate)
 		return
 	}
 	if !s.session.TryLock() {
+		log.Printf("拒绝连接 %s：麦克风正被其他连接使用", r.RemoteAddr)
 		fail("麦克风正被其他连接使用")
 		return
 	}
@@ -181,19 +202,28 @@ func (s *receiver) connect(w http.ResponseWriter, r *http.Request) {
 	audio := NewAudioBuffer(hello.SampleRate)
 	stop, err := s.open(audio)
 	if err != nil {
-		s.logf("初始化失败：%v", err)
+		log.Printf("虚拟麦克风初始化失败：%v", err)
 		fail("虚拟麦克风初始化失败，请检查 ParsecVUD")
 		return
 	}
 	defer stop()
-	clientLabel := "浏览器 " + r.RemoteAddr
+	clientLabel := fmt.Sprintf("浏览器 %s (%dHz)", r.RemoteAddr, hello.SampleRate)
 	if app {
-		clientLabel = "Android " + r.RemoteAddr
+		mode := hello.Mode
+		if mode == "" {
+			mode = "balanced"
+		}
+		clientLabel = fmt.Sprintf("Android %s (%s)", r.RemoteAddr, formatModeLabel(mode))
+		log.Printf("客户端已连接 [Android %s] mode=%s rate=%dHz", r.RemoteAddr, mode, hello.SampleRate)
+	} else {
+		log.Printf("客户端已连接 [浏览器 %s] rate=%dHz", r.RemoteAddr, hello.SampleRate)
 	}
 	s.setClient(clientLabel)
-	defer s.setClient("")
-	s.logf("客户端已连接 %s", r.RemoteAddr)
-	defer s.logf("客户端已断开 %s", r.RemoteAddr)
+	defer func() {
+		s.setLinkStats(linkStats{})
+		s.setClient("")
+		log.Printf("客户端已断开 %s", r.RemoteAddr)
+	}()
 	c.SetReadDeadline(time.Now().Add(15 * time.Second))
 	if app {
 		c.SetPongHandler(func(string) error { return c.SetReadDeadline(time.Now().Add(15 * time.Second)) })
@@ -218,7 +248,7 @@ func (s *receiver) connect(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}()
-	browserAudio(c, audio)
+	browserAudio(c, audio, s.setLinkStats)
 }
 
 func (s *receiver) android(c *websocket.Conn, audio *AudioBuffer, mode string) {
@@ -300,7 +330,13 @@ func (s *receiver) android(c *websocket.Conn, audio *AudioBuffer, mode string) {
 			case stats <- map[string]any{"type": "stats", "bufferMs": st.BufferedMs, "lost": stream.lost, "received": stream.received, "underruns": st.Underruns}:
 			default:
 			}
-			log.Printf("[UDP] 收=%d 丢=%d 迟到/重复=%d 最大间隔=%v 水位=%.1f~%.1fms", stream.received, stream.lost, stream.late, stream.maxGap.Round(time.Millisecond), stream.minFill, stream.maxFill)
+			summary := fmt.Sprintf("收=%d 丢=%d 迟到/重复=%d 最大间隔=%v 水位=%.1f~%.1fms", stream.received, stream.lost, stream.late, stream.maxGap.Round(time.Millisecond), stream.minFill, stream.maxFill)
+			log.Printf("[UDP] %s", summary)
+			s.setLinkStats(linkStats{
+				Kind:    "android",
+				Summary: "UDP " + summary,
+				HasWarn: stream.lost > 0,
+			})
 			stream.maxGap = 0
 			stream.minFill, stream.maxFill = st.BufferedMs, st.BufferedMs
 			lastStats = now

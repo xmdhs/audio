@@ -55,7 +55,7 @@
                     android:layout_height="wrap_content" android:hint="接收端 IPv4" android:inputType="numberDecimal"
                     android:digits="0123456789." android:maxLength="15" android:singleLine="true" />
                 <EditText android:id="@+id/port" style="@style/Choice" android:layout_marginStart="8dp"
-                    android:hint="端口" android:text="8443" android:inputType="number" android:maxLength="5" />
+                    android:hint="端口" android:text="28443" android:inputType="number" android:maxLength="5" />
             </LinearLayout>
             <TextView style="@style/Section" android:text="传输模式" />
             <RadioGroup android:id="@+id/modes" android:layout_width="match_parent"

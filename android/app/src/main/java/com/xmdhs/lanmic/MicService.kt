@@ -60,7 +60,7 @@ class MicService : Service() {
             }
             else -> if (active == null) {
                 try {
-                    val receiver = Receiver(intent.getStringExtra("ip")!!, intent.getIntExtra("port", 8443))
+                    val receiver = Receiver(intent.getStringExtra("ip")!!, intent.getIntExtra("port", 28443))
                     val effects = Effects(intent.getBooleanExtra("agc", false), intent.getBooleanExtra("ns", false),
                         intent.getBooleanExtra("aec", false))
                     val source = CaptureSource.fromId(intent.getIntExtra("source", CaptureSource.MIC.id))

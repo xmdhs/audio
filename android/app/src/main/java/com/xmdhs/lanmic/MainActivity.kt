@@ -53,7 +53,7 @@ class MainActivity : AppCompatActivity() {
         }
         if (savedInstanceState == null) {
             ui.ip.setText(prefs.getString("ip", ""))
-            ui.port.setText(prefs.getInt("port", 8443).toString())
+            ui.port.setText(prefs.getInt("port", 28443).toString())
             ui.modes.check(when (prefs.getString("mode", "balanced")) {
                 "low" -> R.id.low
                 "stable" -> R.id.stable
@@ -197,7 +197,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun input() = Receiver.parse(ui.ip.text.toString().trim(), ui.port.text.toString().ifBlank { "8443" })
+    private fun input() = Receiver.parse(ui.ip.text.toString().trim(), ui.port.text.toString().ifBlank { "28443" })
 
     private fun connect() {
         if (MicService.state.active || !visible) return

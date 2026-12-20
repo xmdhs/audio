@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"github.com/gorilla/websocket"
 	"log"
 	"time"
@@ -16,7 +17,7 @@ type clientMessage struct {
 	BufferedBytes uint64 `json:"bufferedBytes"`
 }
 
-func browserAudio(conn *websocket.Conn, audioBuf *AudioBuffer) {
+func browserAudio(conn *websocket.Conn, audioBuf *AudioBuffer, onStats func(linkStats)) {
 	var lastStats time.Time
 	// WebSocket 接收循环（支持 JSON 握手配置、客户端统计与二进制 PCM 音频帧）
 	var hasCarry bool
@@ -43,7 +44,15 @@ func browserAudio(conn *websocket.Conn, audioBuf *AudioBuffer) {
 			case "stats":
 				if time.Since(lastStats) > time.Second {
 					lastStats = time.Now()
-					log.Printf("[浏览器] 帧=%d 丢=%d 空=%d 积压=%dB", msg.Frames, msg.Dropped, msg.EmptyInputs, msg.BufferedBytes)
+					summary := fmt.Sprintf("帧=%d 丢=%d 空=%d 积压=%dB", msg.Frames, msg.Dropped, msg.EmptyInputs, msg.BufferedBytes)
+					log.Printf("[浏览器] %s", summary)
+					if onStats != nil {
+						onStats(linkStats{
+							Kind:    "browser",
+							Summary: "浏览器 " + summary,
+							HasWarn: msg.Dropped > 0,
+						})
+					}
 				}
 			}
 			continue

@@ -9,13 +9,11 @@ import (
 )
 
 const (
-	defaultPort        = 8443
-	defaultBrowserPort = 8080
+	defaultPort = 28443
 )
 
 type serverConfig struct {
 	Port           int    `json:"port"`
-	BrowserPort    int    `json:"browserPort"`
 	DeviceName     string `json:"deviceName"`
 	AutoStart      bool   `json:"autoStart"`
 	MinimizeToTray bool   `json:"minimizeToTray"`
@@ -29,7 +27,6 @@ func defaultServerConfig() serverConfig {
 	}
 	return serverConfig{
 		Port:           defaultPort,
-		BrowserPort:    defaultBrowserPort,
 		DeviceName:     name,
 		AutoStart:      true,
 		MinimizeToTray: true,
@@ -38,13 +35,7 @@ func defaultServerConfig() serverConfig {
 
 func (c *serverConfig) validate() error {
 	if c.Port < 1 || c.Port > 65535 {
-		return fmt.Errorf("LAN 端口必须在 1-65535 之间")
-	}
-	if c.BrowserPort < 1 || c.BrowserPort > 65535 {
-		return fmt.Errorf("浏览器端口必须在 1-65535 之间")
-	}
-	if c.Port == c.BrowserPort {
-		return fmt.Errorf("LAN 端口和浏览器端口不能相同")
+		return fmt.Errorf("监听端口必须在 1-65535 之间")
 	}
 	c.DeviceName = strings.TrimSpace(c.DeviceName)
 	if c.DeviceName == "" {

@@ -14,14 +14,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
-
-const maxLogLines = 100
 
 type guiApp struct {
 	win  *mygo.Window
@@ -32,29 +31,43 @@ type guiApp struct {
 	done   chan struct{}
 	runSeq uint64
 
+	appReady       atomic.Bool
+	flushMu        sync.Mutex
+	flushScheduled bool
+	logs           *logBuffer
+
 	// UI signals (accessed on the main thread)
+	activeTab *ui.Signal[int]
+	logFilter *ui.Signal[int]
+	logRev    *ui.Signal[uint64]
+
 	portText       *ui.Signal[string]
-	browserPortTxt *ui.Signal[string]
 	deviceNameTxt  *ui.Signal[string]
 	autoStart      *ui.Signal[bool]
 	minimizeToTray *ui.Signal[bool]
 
-	running    *ui.Signal[bool]
-	statusText *ui.Signal[string]
-	clientText *ui.Signal[string]
-	lanAddrs   *ui.Signal[string]
-	browserURL *ui.Signal[string]
-	noticeText *ui.Signal[string]
-	logsText   *ui.Signal[string]
+	running        *ui.Signal[bool]
+	statusText     *ui.Signal[string]
+	clientText     *ui.Signal[string]
+	lanAddrs       *ui.Signal[string]
+	lanCopyTarget  string
+	audioStateText *ui.Signal[string]
+	audioWarn      *ui.Signal[bool]
+	linkStateText  *ui.Signal[string]
+	linkWarn       *ui.Signal[bool]
+	noticeText     *ui.Signal[string]
+	noticeIsErr    *ui.Signal[bool]
 
-	logLines []string
+	logScrollEl ui.Element
 }
 
 func newGUIApp() *guiApp {
 	cfg := loadConfig()
-	return &guiApp{
+	g := &guiApp{
+		activeTab:      ui.NewSignal(0),
+		logFilter:      ui.NewSignal(int(logFilterAll)),
+		logRev:         ui.NewSignal(uint64(0)),
 		portText:       ui.NewSignal(strconv.Itoa(cfg.Port)),
-		browserPortTxt: ui.NewSignal(strconv.Itoa(cfg.BrowserPort)),
 		deviceNameTxt:  ui.NewSignal(cfg.DeviceName),
 		autoStart:      ui.NewSignal(cfg.AutoStart),
 		minimizeToTray: ui.NewSignal(cfg.MinimizeToTray),
@@ -62,44 +75,66 @@ func newGUIApp() *guiApp {
 		statusText:     ui.NewSignal("已停止"),
 		clientText:     ui.NewSignal("空闲"),
 		lanAddrs:       ui.NewSignal("未启动"),
-		browserURL:     ui.NewSignal("未启动"),
+		audioStateText: ui.NewSignal("空闲（等待客户端连接）"),
+		audioWarn:      ui.NewSignal(false),
+		linkStateText:  ui.NewSignal("无活动传输"),
+		linkWarn:       ui.NewSignal(false),
 		noticeText:     ui.NewSignal(""),
-		logsText:       ui.NewSignal(""),
+		noticeIsErr:    ui.NewSignal(false),
 	}
+	g.logs = newLogBuffer(g.scheduleLogFlush)
+	return g
 }
 
-func (g *guiApp) appendLog(line string) {
-	line = strings.TrimRight(line, "\r\n")
-	if line == "" {
+func (g *guiApp) scheduleLogFlush() {
+	if !g.appReady.Load() {
 		return
 	}
-	entry := fmt.Sprintf("[%s] %s", time.Now().Format("15:04:05"), line)
-	mygo.RunOnMain(func() {
-		g.logLines = append(g.logLines, entry)
-		if len(g.logLines) > maxLogLines {
-			g.logLines = g.logLines[len(g.logLines)-maxLogLines:]
+	g.flushMu.Lock()
+	if g.flushScheduled {
+		g.flushMu.Unlock()
+		return
+	}
+	g.flushScheduled = true
+	g.flushMu.Unlock()
+
+	time.AfterFunc(80*time.Millisecond, func() {
+		g.flushMu.Lock()
+		g.flushScheduled = false
+		g.flushMu.Unlock()
+		if !g.appReady.Load() {
+			return
 		}
-		g.logsText.Set(strings.Join(g.logLines, "\n"))
+		mygo.RunOnMain(func() {
+			g.logRev.Set(g.logRev.Peek() + 1)
+		})
 	})
 }
 
 func (g *guiApp) clearLogs() {
-	g.logLines = nil
-	g.logsText.Set("")
+	g.logs.Clear()
+	g.logRev.Set(g.logRev.Peek() + 1)
+}
+
+func (g *guiApp) setNotice(msg string, isErr bool) {
+	g.noticeIsErr.Set(isErr)
+	g.noticeText.Set(msg)
+}
+
+func (g *guiApp) resetTelemetry() {
+	g.audioStateText.Set("空闲（等待客户端连接）")
+	g.audioWarn.Set(false)
+	g.linkStateText.Set("无活动传输")
+	g.linkWarn.Set(false)
 }
 
 func (g *guiApp) readConfig() (serverConfig, error) {
 	lanPort, err := strconv.Atoi(strings.TrimSpace(g.portText.Peek()))
 	if err != nil {
-		return serverConfig{}, fmt.Errorf("LAN 端口必须是数字")
-	}
-	browserPort, err := strconv.Atoi(strings.TrimSpace(g.browserPortTxt.Peek()))
-	if err != nil {
-		return serverConfig{}, fmt.Errorf("浏览器端口必须是数字")
+		return serverConfig{}, fmt.Errorf("监听端口必须是数字")
 	}
 	cfg := serverConfig{
 		Port:           lanPort,
-		BrowserPort:    browserPort,
 		DeviceName:     strings.TrimSpace(g.deviceNameTxt.Peek()),
 		AutoStart:      g.autoStart.Peek(),
 		MinimizeToTray: g.minimizeToTray.Peek(),
@@ -113,29 +148,52 @@ func (g *guiApp) readConfig() (serverConfig, error) {
 func (g *guiApp) saveOnly() {
 	cfg, err := g.readConfig()
 	if err != nil {
-		g.noticeText.Set("配置错误: " + err.Error())
+		g.setNotice("配置错误: "+err.Error(), true)
 		return
 	}
 	if err := saveConfig(cfg); err != nil {
-		g.noticeText.Set("保存配置失败: " + err.Error())
+		g.setNotice("保存配置失败: "+err.Error(), true)
 		return
 	}
 	g.deviceNameTxt.Set(cfg.DeviceName)
-	g.noticeText.Set("配置已保存")
+	g.setNotice("配置已保存", false)
+}
+
+func (g *guiApp) copyLanAddrs() {
+	if g.lanCopyTarget == "" {
+		g.setNotice("服务未启动或未检测到局域网地址", true)
+		return
+	}
+	mygo.Clipboard.WriteText(g.lanCopyTarget)
+	g.setNotice("已复制局域网地址: "+g.lanCopyTarget, false)
+}
+
+func (g *guiApp) copyFilteredLogs() {
+	text, shown, _, _ := g.logs.Snapshot(logFilter(g.logFilter.Peek()))
+	if shown == 0 {
+		return
+	}
+	mygo.Clipboard.WriteText(text)
+}
+
+func (g *guiApp) scrollLogsToBottom() {
+	if g.logScrollEl != (ui.Element{}) {
+		g.logScrollEl.ScrollTo(0, 1e9)
+	}
 }
 
 func (g *guiApp) startServer() {
 	cfg, err := g.readConfig()
 	if err != nil {
-		g.noticeText.Set("配置错误: " + err.Error())
+		g.setNotice("配置错误: "+err.Error(), true)
 		g.statusText.Set("配置无效")
 		return
 	}
 	if err := saveConfig(cfg); err != nil {
-		g.appendLog("保存配置失败: " + err.Error())
+		log.Printf("保存配置失败: %v", err)
 	}
 	g.deviceNameTxt.Set(cfg.DeviceName)
-	g.noticeText.Set("")
+	g.setNotice("", false)
 
 	g.stopServerSync()
 
@@ -151,46 +209,90 @@ func (g *guiApp) startServer() {
 	g.running.Set(true)
 	g.statusText.Set("启动中...")
 	g.clientText.Set("空闲")
+	g.resetTelemetry()
 	g.updateTrayMenu()
 
+	isCurrent := func() bool {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		return g.runSeq == seq
+	}
+
+	onAudioStats := func(st audioStats) {
+		summary := fmt.Sprintf(
+			"%s · 缓冲 %.1f / %.0f ms · %d Hz (%+d ppm) · 欠载 %d 溢出 %d",
+			st.State, st.BufferedMs, st.TargetMs, st.InputSampleRate, st.SkewPPM, st.Underruns, st.Overflows,
+		)
+		if st.URBMissed > 0 || st.URBErrors > 0 {
+			summary += fmt.Sprintf(" · URB miss=%d err=%d", st.URBMissed, st.URBErrors)
+		}
+		warn := st.Underruns > 0 || st.Overflows > 0 || st.URBErrors > 0
+		mygo.RunOnMain(func() {
+			if !isCurrent() {
+				return
+			}
+			g.audioStateText.Set(summary)
+			g.audioWarn.Set(warn)
+		})
+	}
+
 	hooks := &serverHooks{
-		OnReady: func(addrs []string, browser string) {
+		OnReady: func(addrs []string) {
 			joined := "未检测到局域网 IPv4"
+			copyVal := ""
 			if len(addrs) > 0 {
 				joined = strings.Join(addrs, "  |  ")
+				copyVal = strings.Join(addrs, "\n")
 			}
 			mygo.RunOnMain(func() {
-				g.mu.Lock()
-				current := g.runSeq == seq
-				g.mu.Unlock()
-				if !current {
+				if !isCurrent() {
 					return
 				}
 				g.statusText.Set("运行中")
 				g.lanAddrs.Set(joined)
-				g.browserURL.Set(browser)
+				g.lanCopyTarget = copyVal
 			})
 		},
 		OnClient: func(client string) {
-			if client == "" {
-				client = "空闲"
-			}
 			mygo.RunOnMain(func() {
-				g.mu.Lock()
-				current := g.runSeq == seq
-				g.mu.Unlock()
-				if !current {
+				if !isCurrent() {
 					return
 				}
-				g.clientText.Set(client)
+				if client == "" {
+					g.clientText.Set("空闲")
+					g.resetTelemetry()
+				} else {
+					g.clientText.Set(client)
+					g.audioStateText.Set("已连接，等待音频流...")
+					g.audioWarn.Set(false)
+					g.linkStateText.Set("等待链路统计...")
+					g.linkWarn.Set(false)
+				}
 			})
 		},
-		OnLog: g.appendLog,
+		OnLinkStats: func(st linkStats) {
+			mygo.RunOnMain(func() {
+				if !isCurrent() {
+					return
+				}
+				if st.Summary == "" {
+					g.linkStateText.Set("无活动传输")
+					g.linkWarn.Set(false)
+				} else {
+					g.linkStateText.Set(st.Summary)
+					g.linkWarn.Set(st.HasWarn)
+				}
+			})
+		},
+	}
+
+	open := func(ab *AudioBuffer) (func(), error) {
+		return openMicrophoneWithStats(ab, onAudioStats)
 	}
 
 	go func() {
 		defer close(done)
-		err := serve(ctx, cfg, openMicrophone, hooks)
+		err := serve(ctx, cfg, open, hooks)
 		mygo.RunOnMain(func() {
 			g.mu.Lock()
 			current := g.runSeq == seq
@@ -205,14 +307,15 @@ func (g *guiApp) startServer() {
 			g.running.Set(false)
 			g.clientText.Set("空闲")
 			g.lanAddrs.Set("未启动")
-			g.browserURL.Set("未启动")
+			g.lanCopyTarget = ""
+			g.resetTelemetry()
 			if err != nil {
 				g.statusText.Set("启动失败")
-				g.noticeText.Set(err.Error())
-				g.appendLog("服务异常退出: " + err.Error())
+				g.setNotice(err.Error(), true)
+				log.Printf("服务异常退出: %v", err)
 			} else {
 				g.statusText.Set("已停止")
-				g.appendLog("服务已停止")
+				log.Println("服务已停止")
 			}
 			g.updateTrayMenu()
 		})
@@ -241,14 +344,15 @@ func (g *guiApp) stopServerSync() {
 	g.statusText.Set("已停止")
 	g.clientText.Set("空闲")
 	g.lanAddrs.Set("未启动")
-	g.browserURL.Set("未启动")
+	g.lanCopyTarget = ""
+	g.resetTelemetry()
 	g.updateTrayMenu()
 }
 
 func (g *guiApp) toggleServer() {
 	if g.running.Peek() {
 		g.stopServerSync()
-		g.appendLog("服务已停止")
+		log.Println("服务已停止")
 	} else {
 		g.startServer()
 	}
@@ -301,17 +405,24 @@ var (
 		s.Width(s.Fill),
 		s.Height(s.Fill),
 		s.Padding(16),
-		s.Gap(12),
+		s.Gap(10),
 		s.Background(s.Palette.Background),
 	)
 	cardStyle = s.Of(
 		s.Width(s.Fill),
-		s.Padding(12),
-		s.Gap(8),
+		s.Padding(14),
+		s.Gap(10),
 		s.Background(s.Palette.Surface),
 		s.BorderWidth(1),
 		s.BorderColor(s.Palette.Border),
 		s.Radius(8),
+	)
+	tabBodyStyle = s.Of(
+		s.Width(s.Fill),
+		s.Height(s.Fill),
+		s.Grow(1),
+		s.Gap(12),
+		s.PaddingTop(4),
 	)
 	rowCenter = s.Of(
 		s.Direction(s.Horizontal),
@@ -319,7 +430,7 @@ var (
 		s.Gap(8),
 	)
 	titleStyle = s.Of(
-		s.FontSize(20),
+		s.FontSize(18),
 		s.FontWeight(s.Bold),
 	)
 	sectionTitle = s.Of(
@@ -342,64 +453,109 @@ var (
 	inputStyle = s.Of(
 		s.Grow(1),
 	)
-	noticeStyle = s.Of(
-		s.FontSize(12),
-		s.TextColor(s.Palette.Danger),
-	)
 	logBoxStyle = s.Of(
 		s.Width(s.Fill),
 		s.Grow(1),
 		s.Height(0),
-		s.Padding(8),
-		s.Background(s.Palette.Background),
+		s.Padding(10),
+		s.Background(s.Palette.Surface),
 		s.BorderWidth(1),
 		s.BorderColor(s.Palette.Border),
-		s.Radius(6),
+		s.Radius(8),
 	)
 	logTextStyle = s.Of(
+		s.Font("Consolas"),
 		s.FontSize(11),
+		s.LineHeight(17),
 		s.TextColor(s.Palette.Text),
 	)
 )
 
 func (g *guiApp) view() {
 	ui.Column().Style(pageStyle).Children(func() {
-		// Header
+		// Top persistent header
 		ui.Row().Style(rowCenter).Children(func() {
 			ui.Column().Style(s.Of(s.Grow(1), s.Gap(2))).Children(func() {
-				ui.Text("LanMic").Style(titleStyle)
-				ui.Text("局域网麦克风接收端（仅限可信局域网）").Style(mutedStyle)
+				ui.Row().Style(rowCenter).Children(func() {
+					ui.Text("LanMic").Style(titleStyle)
+					ui.Text(g.statusText).Style(s.Of(
+						s.PaddingX(8),
+						s.PaddingY(2),
+						s.Radius(10),
+						s.FontSize(11),
+						s.FontWeight(s.Bold),
+						s.TextColor(s.Palette.AccentText),
+						s.Background(func() s.Color {
+							if g.running.Get() {
+								return s.Palette.Success
+							}
+							return s.Palette.TextMuted
+						}),
+					))
+				})
+				ui.Text(func() string {
+					return "当前连接: " + g.clientText.Get() + " · 仅限可信局域网"
+				}).Style(mutedStyle)
 			})
-			ui.Text(g.statusText).Style(s.Of(
-				s.PaddingX(10),
-				s.PaddingY(4),
-				s.Radius(12),
-				s.FontSize(12),
-				s.FontWeight(s.Bold),
-				s.TextColor(s.Palette.AccentText),
-				s.Background(func() s.Color {
-					if g.running.Get() {
-						return s.Palette.Success
-					}
-					return s.Palette.TextMuted
-				}),
-			))
+			ui.PrimaryButton(func() string {
+				if g.running.Get() {
+					return "停止服务"
+				}
+				return "启动服务"
+			}).OnClick(g.toggleServer)
+			ui.Button("隐藏到托盘").OnClick(func() { g.win.Hide() })
 		})
 
-		// Service status card
+		// Tabs navigation
+		ui.Column().Style(s.Of(s.Width(s.Fill), s.Gap(0))).Children(func() {
+			ui.Tabs(g.activeTab, "概览与设置", "运行日志")
+			ui.Divider()
+		})
+
+		// Tab content panels
+		ui.TabPanels(g.activeTab, g.overviewTab, g.logsTab)
+	})
+}
+
+func (g *guiApp) overviewTab() {
+	ui.Column().Style(tabBodyStyle).Children(func() {
+		// Service & live telemetry card
 		ui.Column().Style(cardStyle).Children(func() {
 			ui.Text("运行状态").Style(sectionTitle)
 			ui.Row().Style(rowCenter).Children(func() {
 				ui.Text("局域网地址").Style(labelStyle)
 				ui.Text(g.lanAddrs).Style(valueStyle)
-			})
-			ui.Row().Style(rowCenter).Children(func() {
-				ui.Text("本地浏览器入口").Style(labelStyle)
-				ui.Text(g.browserURL).Style(valueStyle)
+				ui.Button("复制").Disabled(func() bool { return !g.running.Get() }).OnClick(g.copyLanAddrs)
 			})
 			ui.Row().Style(rowCenter).Children(func() {
 				ui.Text("当前连接").Style(labelStyle)
 				ui.Text(g.clientText).Style(valueStyle)
+			})
+			ui.Row().Style(rowCenter).Children(func() {
+				ui.Text("音频链路").Style(labelStyle)
+				ui.Text(g.audioStateText).Style(s.Of(
+					s.Grow(1),
+					s.FontSize(12),
+					s.TextColor(func() s.Color {
+						if g.audioWarn.Get() {
+							return s.Palette.Warning
+						}
+						return s.Palette.Text
+					}),
+				))
+			})
+			ui.Row().Style(rowCenter).Children(func() {
+				ui.Text("传输统计").Style(labelStyle)
+				ui.Text(g.linkStateText).Style(s.Of(
+					s.Grow(1),
+					s.FontSize(12),
+					s.TextColor(func() s.Color {
+						if g.linkWarn.Get() {
+							return s.Palette.Warning
+						}
+						return s.Palette.TextMuted
+					}),
+				))
 			})
 		})
 
@@ -407,12 +563,8 @@ func (g *guiApp) view() {
 		ui.Column().Style(cardStyle).Children(func() {
 			ui.Text("服务设置").Style(sectionTitle)
 			ui.Row().Style(rowCenter).Children(func() {
-				ui.Text("LAN 端口 (TCP/UDP)").Style(labelStyle)
-				ui.TextInput(g.portText).Placeholder("8443").Label("LAN 端口").Style(inputStyle)
-			})
-			ui.Row().Style(rowCenter).Children(func() {
-				ui.Text("浏览器端口 (HTTP)").Style(labelStyle)
-				ui.TextInput(g.browserPortTxt).Placeholder("8080").Label("浏览器端口").Style(inputStyle)
+				ui.Text("监听端口 (TCP/UDP)").Style(labelStyle)
+				ui.TextInput(g.portText).Placeholder(strconv.Itoa(defaultPort)).Label("监听端口").Style(inputStyle)
 			})
 			ui.Row().Style(rowCenter).Children(func() {
 				ui.Text("发现名称 (mDNS)").Style(labelStyle)
@@ -423,50 +575,59 @@ func (g *guiApp) view() {
 				ui.Checkbox(g.minimizeToTray, "关闭窗口时最小化到托盘")
 			})
 			ui.Row().Style(rowCenter).Children(func() {
-				ui.PrimaryButton(func() string {
-					if g.running.Get() {
-						return "停止服务"
-					}
-					return "启动服务"
-				}).OnClick(g.toggleServer)
 				ui.Button("应用并重启").Disabled(func() bool { return !g.running.Get() }).OnClick(g.startServer)
 				ui.Button("保存配置").OnClick(g.saveOnly)
 				ui.Spacer()
-				ui.Button("隐藏到托盘").OnClick(func() { g.win.Hide() })
-			})
-			ui.Text(g.noticeText).Style(noticeStyle)
-		})
-
-		// Logs card
-		ui.Column().Style(s.Of(
-			s.Width(s.Fill),
-			s.Grow(1),
-			s.Height(0),
-			s.Padding(12),
-			s.Gap(8),
-			s.Background(s.Palette.Surface),
-			s.BorderWidth(1),
-			s.BorderColor(s.Palette.Border),
-			s.Radius(8),
-		)).Children(func() {
-			ui.Row().Style(rowCenter).Children(func() {
-				ui.Text("运行日志").Style(sectionTitle)
-				ui.Spacer()
-				ui.Button("清空").OnClick(g.clearLogs)
-			})
-			ui.ScrollView().Style(logBoxStyle).Children(func() {
-				ui.Text(func() string {
-					if t := g.logsText.Get(); t != "" {
-						return t
-					}
-					return "暂无日志"
-				}).Style(logTextStyle)
+				ui.Text(g.noticeText).Style(s.Of(
+					s.FontSize(12),
+					s.TextColor(func() s.Color {
+						if g.noticeIsErr.Get() {
+							return s.Palette.Danger
+						}
+						return s.Palette.Success
+					}),
+				))
 			})
 		})
 	})
 }
 
+func (g *guiApp) logsTab() {
+	ui.Column().Style(tabBodyStyle).Children(func() {
+		// Log toolbar
+		ui.Row().Style(rowCenter).Children(func() {
+			ui.Segmented(g.logFilter, "全部", "仅事件", "仅错误").Label("日志筛选")
+			ui.Text(func() string {
+				_ = g.logRev.Get()
+				_, shown, total, errs := g.logs.Snapshot(logFilter(g.logFilter.Get()))
+				if errs > 0 {
+					return fmt.Sprintf("显示 %d / 共 %d 条 · 错误 %d", shown, total, errs)
+				}
+				return fmt.Sprintf("显示 %d / 共 %d 条", shown, total)
+			}).Style(mutedStyle)
+			ui.Spacer()
+			ui.Button("回到底部").OnClick(g.scrollLogsToBottom)
+			ui.Button("复制").OnClick(g.copyFilteredLogs)
+			ui.Button("清空").OnClick(g.clearLogs)
+		})
+
+		// Full-height log scroll area
+		g.logScrollEl = ui.ScrollView().FollowEnd().Style(logBoxStyle)
+		g.logScrollEl.Children(func() {
+			ui.Text(func() string {
+				_ = g.logRev.Get()
+				text, shown, _, _ := g.logs.Snapshot(logFilter(g.logFilter.Get()))
+				if shown == 0 {
+					return "暂无匹配的日志"
+				}
+				return text
+			}).Style(logTextStyle)
+		})
+	})
+}
+
 func (g *guiApp) ready() {
+	g.appReady.Store(true)
 	var err error
 	g.tray, err = mygo.NewTray(mygo.TrayOptions{
 		Icon:    trayIcon(),
@@ -485,9 +646,9 @@ func (g *guiApp) ready() {
 
 	g.win = mygo.NewWindow(mygo.WindowOptions{
 		Title:     "LanMic",
-		Width:     560,
+		Width:     700,
 		Height:    620,
-		MinWidth:  480,
+		MinWidth:  580,
 		MinHeight: 520,
 		Content:   ui.View(g.view),
 	})
@@ -499,11 +660,14 @@ func (g *guiApp) ready() {
 	})
 
 	mygo.App.OnWillQuit(func(*mygo.QuitEvent) {
+		g.appReady.Store(false)
 		g.stopServerSync()
 		if g.tray != nil {
 			g.tray.Destroy()
 		}
 	})
+
+	g.logRev.Set(g.logRev.Peek() + 1)
 
 	if g.autoStart.Peek() {
 		g.startServer()
@@ -535,6 +699,8 @@ func trayIcon() []byte {
 
 func runGUI() error {
 	g := newGUIApp()
+	log.SetFlags(0)
+	log.SetOutput(g.logs)
 	mygo.App.SetName("LanMic")
 	mygo.App.OnWindowAllClosed(func() {})
 	mygo.App.WhenReady(g.ready)

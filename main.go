@@ -22,6 +22,10 @@ func main() {
 }
 
 func openMicrophone(audioBuf *AudioBuffer) (func(), error) {
+	return openMicrophoneWithStats(audioBuf, nil)
+}
+
+func openMicrophoneWithStats(audioBuf *AudioBuffer, onStats func(audioStats)) (func(), error) {
 	hub, device, err := initVoice()
 	if err != nil {
 		return nil, err
@@ -195,6 +199,8 @@ func openMicrophone(audioBuf *AudioBuffer) (func(), error) {
 				} else if st.Playing {
 					state = "播放中"
 				}
+				missed := urbMissed.Load()
+				errs := urbErrors.Load()
 				log.Printf(
 					"[状态] %s 缓冲=%.1fms(目标%.0fms) 采样率=%dHz 速率微调=%+dppm 近2秒(收=%dB/%.0fHz,URB=%d,包=%d,发=%dB,唤醒=%d,超时=%d) 累计(miss=%d,err=%d) 欠载=%d 溢出=%d",
 					state,
@@ -205,11 +211,25 @@ func openMicrophone(audioBuf *AudioBuffer) (func(), error) {
 					rxDelta, rxHz,
 					urbFilled.Swap(0), packets.Swap(0), submittedBytes.Swap(0),
 					signals.Swap(0), timeouts.Swap(0),
-					urbMissed.Load(),
-					urbErrors.Load(),
+					missed,
+					errs,
 					st.Underruns,
 					st.Overflows,
 				)
+				if onStats != nil {
+					onStats(audioStats{
+						State:           state,
+						BufferedMs:      st.BufferedMs,
+						TargetMs:        st.TargetMs,
+						InputSampleRate: st.InputSampleRate,
+						RxHz:            rxHz,
+						SkewPPM:         st.SkewPPM,
+						Underruns:       st.Underruns,
+						Overflows:       st.Overflows,
+						URBMissed:       missed,
+						URBErrors:       errs,
+					})
+				}
 			}
 		}
 	}()

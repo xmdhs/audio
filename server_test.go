@@ -22,7 +22,7 @@ func TestAndroidSession(t *testing.T) {
 	started := make(chan *AudioBuffer, 1)
 	stopped := make(chan struct{}, 1)
 	s := &receiver{ctx: context.Background(), udp: udp, open: func(a *AudioBuffer) (func(), error) { started <- a; return func() { stopped <- struct{}{} }, nil }}
-	server := httptest.NewServer(s.routes(true))
+	server := httptest.NewServer(s.routes())
 	defer server.Close()
 	connect := func() *websocket.Conn {
 		t.Helper()
@@ -79,17 +79,17 @@ func TestAndroidSession(t *testing.T) {
 	}
 }
 
-func TestLocalRoutes(t *testing.T) {
+func TestRoutes(t *testing.T) {
 	s := &receiver{}
-	local := s.routes(false)
-	for path, status := range map[string]int{"/": 200, "/control": 404, "/main.go": 404, "/.git/config": 404, "/android/signing/shared.p12": 404} {
+	handler := s.routes()
+	for path, status := range map[string]int{"/": 200, "/main.go": 404, "/.git/config": 404, "/android/signing/shared.p12": 404} {
 		rr := httptest.NewRecorder()
 		r := httptest.NewRequest("GET", path, nil)
 		r.Header.Set("Origin", "https://other.invalid")
 		r.Header.Set("Connection", "Upgrade")
 		r.Header.Set("Upgrade", "websocket")
 		r.Header.Set("Sec-WebSocket-Version", "13")
-		local.ServeHTTP(rr, r)
+		handler.ServeHTTP(rr, r)
 		if rr.Code != status {
 			t.Errorf("%s: %d", path, rr.Code)
 		}
@@ -99,7 +99,7 @@ func TestLocalRoutes(t *testing.T) {
 func TestCrossOriginBrowserAudio(t *testing.T) {
 	end := make(chan BufferStats, 1)
 	s := &receiver{ctx: context.Background(), open: func(a *AudioBuffer) (func(), error) { return func() { end <- a.Stats() }, nil }}
-	srv := httptest.NewServer(s.routes(false))
+	srv := httptest.NewServer(s.routes())
 	defer srv.Close()
 	c, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http")+"/ws", http.Header{"Origin": []string{"https://other.invalid"}})
 	if err != nil {

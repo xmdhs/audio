@@ -464,9 +464,10 @@ var (
 		s.Radius(8),
 	)
 	logTextStyle = s.Of(
+		s.Width(s.Fill),
 		s.Font("Consolas"),
 		s.FontSize(11),
-		s.LineHeight(17),
+		s.LineHeight(1.5),
 		s.TextColor(s.Palette.Text),
 	)
 )
@@ -621,7 +622,7 @@ func (g *guiApp) logsTab() {
 					return "暂无匹配的日志"
 				}
 				return text
-			}).Style(logTextStyle)
+			}).Style(logTextStyle).Selectable()
 		})
 	})
 }
